@@ -4,6 +4,44 @@ Antigravity 上でそのまま稼働する、**完全無料（外部LLM APIキ�
 
 オーケストレーション役のメインエージェントが指示を受け付けると、6つの専門サブエージェントが3段階パイプラインで協調し、天候・馬場バイアス・展開・血統・能力・調教・騎手・オッズ期待値・反証を踏まえた**プロ納得の予想根拠と推奨買い目**を出力します。
 
+## 導入方法（セットアップ手順）
+
+### 前提環境
+
+- **Google Antigravity**（デスクトップアプリ推奨）
+- **Git**（リポジトリの取得・更新用）
+- **Python 3.8 以上**（`run_workflow` および `bet_calculator.py` 実行用。標準ライブラリのみのため追加の `pip install` は不要です）
+
+### Step 1：Google Antigravity をインストール
+
+1. 公式サイト（ https://antigravity.google または https://antigravity.google/download ）にアクセスし、お使いの OS 向けインストーラー（Windows x64 / ARM64、macOS、Linux）をダウンロードしてインストールします。
+2. アプリを起動し、Google アカウントでサインインします（本システムは Antigravity 上で完結するため、外部 LLM API キーや Vertex AI の設定は不要です）。
+
+### Step 2：GitHub からファイルを取得（クローン／最新版のプル）
+
+ターミナル（PowerShell 等）で任意の作業ディレクトリに移動し、以下のコマンドを実行します。
+
+- **初回取得（Clone）**:
+  ```bash
+  git clone https://github.com/shanatan74-cloud/keiba_agent.git
+  cd keiba_agent
+  ```
+- **2回目以降、最新版を取り込む場合（Pull）**:
+  ```bash
+  cd keiba_agent
+  git pull origin main
+  ```
+- **※ Git を使わずに試す場合**: GitHub リポジトリページ（ https://github.com/shanatan74-cloud/keiba_agent ）の `Code` → `Download ZIP` からダウンロードし、解凍したフォルダを使用してください。
+
+### Step 3：Antigravity でプロジェクトを開く
+
+1. Antigravity 左サイドバーの **Projects** から、取得した `keiba_agent` フォルダを開きます。
+2. `.agents/plugins/keiba-predictor/` がワークスペースプラグインとして自動認識されます（左サイドバーの **Skills & Customizations** から `keiba-predictor` が有効になっていることを確認できます）。
+
+### Step 4：チャットで予想を開始
+
+チャット欄にレース名・予算・希望券種を入力して送信します（初回実行時に Web 検索や Python スクリプト実行の確認ダイアログが表示された場合は許可してください）。
+
 ## アーキテクチャ
 
 ```mermaid
