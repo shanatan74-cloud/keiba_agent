@@ -1,2 +1,67 @@
-# keiba_agent
-競馬予想
+# 競馬予想マルチエージェント（Antigravity ネイティブ構成）
+
+Antigravity 上でそのまま稼働する、**完全無料（外部LLM APIキー・Vertex AI 不要）**の競馬予想マルチエージェントプラグイン（`.agents/plugins/keiba-predictor/`）です。
+
+オーケストレーション役のメインエージェントが指示を受け付けると、6つの専門サブエージェントが3段階パイプラインで協調し、天候・馬場バイアス・展開・血統・能力・調教・騎手・オッズ期待値・反証を踏まえた**プロ納得の予想根拠と推奨買い目**を出力します。
+
+## アーキテクチャ
+
+```mermaid
+flowchart TD
+    U["ユーザー依頼（レース名・予算・希望券種）"] --> O["メインエージェント（オーケストレーター）"]
+    O --> S1["Stage 1: keiba-researcher<br/>出馬表・競馬場/距離実績・天候・馬場・近走・想定オッズ収集"]
+    S1 --> P1["keiba-pace-analyst<br/>脚質・隊列・展開ペース"]
+    S1 --> P2["keiba-weather-track-pedigree<br/>競馬場/距離実績・天候馬場・血統"]
+    S1 --> P3["keiba-form-jockey-training<br/>絶対能力・条件替わり・調教・騎手"]
+    S1 --> P4["keiba-odds-value-critic<br/>オッズ期待値・危険馬・穴馬・死角"]
+    P1 --> S3["Stage 3: keiba-betting-strategist<br/>見解調停・最終印・反証・買い目設計"]
+    P2 --> S3
+    P3 --> S3
+    P4 --> S3
+    S3 --> CALC["bet_calculator.py<br/>100円単位配分・合成オッズ・トリガミ検証"]
+    CALC --> OUT["最終レポート（根拠＋推奨買い目＋免責事項）"]
+```
+
+## 特徴とガードレール
+
+- **馬毎の競馬場・距離実績とコース適性**: 当該競馬場・当該距離・同コースの着度数実績と、血統・条件替わり（好転／割引）を掛け合わせて適性を評価します（`初コース`・`初距離`・`未確認`を区別）。
+- **天候・馬場バイアスの重視**: 降水予報・風・クッション値・含水率・コース替わりに加え、当日の天候悪化時シナリオ（良 vs 道悪）まで提示します。
+- **反証（デビルズアドボケート）**: 本命馬 `◎` や上位人気馬の「死角・負ける条件」を必ず明記します。
+- **決定論的な資金管理**: `bet_calculator.py` で100円単位の配分（`manual` / `equal` / `dutch`）・予算上限・合成オッズ・トリガミ有無を厳密に計算します。
+- **ハルシネーション抑止＆安全制約**: 未確認情報は `未確認／要当日確認` と明記し、架空レースの捏造・的中保証・馬券購入代行を行いません。
+
+## 使い方（チャットでの実行例）
+
+プラグインが読み込まれている状態で（追加直後は次のターンから有効化）、Antigravity のチャットで以下のように話しかけるだけでオーケストレーターが起動します。
+
+- 「今週末のメイン重賞を予算10,000円で予想して。天候・馬場状態も含めてプロ目線の根拠と買い目を出して」
+- 「有馬記念を予想して。予算5,000円、馬連とワイド中心でトリガミしない買い目にして」
+- 「雨が降りそうな重馬場想定で、東京芝2400mのレース展開と狙い目を分析して」
+
+## ディレクトリ構成
+
+```text
+.agents/plugins/keiba-predictor/
+├── plugin.json
+├── rules/AGENTS.md
+├── agents/
+│   ├── keiba-researcher.md
+│   ├── keiba-pace-analyst.md
+│   ├── keiba-weather-track-pedigree.md
+│   ├── keiba-form-jockey-training.md
+│   ├── keiba-odds-value-critic.md
+│   └── keiba-betting-strategist.md
+└── skills/keiba-prediction/
+    ├── SKILL.md
+    ├── workflows/predict_race.py
+    ├── references/report_template.md
+    └── scripts/bet_calculator.py
+tests/
+└── test_bet_calculator.py
+```
+
+## 検証コマンド
+
+```powershell
+python -m unittest discover -s tests -v
+```
