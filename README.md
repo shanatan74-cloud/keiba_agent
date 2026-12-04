@@ -2,7 +2,7 @@
 
 Antigravity 上でそのまま稼働する、**完全無料（外部LLM APIキー・Vertex AI 不要）**の競馬予想マルチエージェントプラグイン（`.agents/plugins/keiba-predictor/`）です。
 
-オーケストレーション役のメインエージェントが指示を受け付けると、6つの専門サブエージェントが3段階パイプラインで協調し、天候・馬場バイアス・展開・血統・能力・調教・騎手・オッズ期待値・反証を踏まえた**プロ納得の予想根拠と推奨買い目**を出力します。
+オーケストレーション役のメインエージェントが指示を受け付けると、**7つの専門サブエージェント**と**3つの決定論的検証スクリプト**が4段階パイプラインで協調し、天候・馬場バイアス・展開・競馬場/距離実績・血統・能力・調教・騎手・オッズ期待値・反証を踏まえた**一次ソース検証済みの予想根拠と推奨買い目**を出力します。
 
 ## 導入方法（セットアップ手順）
 
@@ -47,21 +47,27 @@ Antigravity 上でそのまま稼働する、**完全無料（外部LLM APIキ�
 ```mermaid
 flowchart TD
     U["ユーザー依頼（レース名・予算・希望券種）"] --> O["メインエージェント（オーケストレーター）"]
-    O --> S1["Stage 1: keiba-researcher<br/>出馬表・競馬場/距離実績・天候・馬場・近走・想定オッズ収集"]
-    S1 --> P1["keiba-pace-analyst<br/>脚質・隊列・展開ペース"]
-    S1 --> P2["keiba-weather-track-pedigree<br/>競馬場/距離実績・天候馬場・血統"]
-    S1 --> P3["keiba-form-jockey-training<br/>絶対能力・条件替わり・調教・騎手"]
-    S1 --> P4["keiba-odds-value-critic<br/>オッズ期待値・危険馬・穴馬・死角"]
-    P1 --> S3["Stage 3: keiba-betting-strategist<br/>見解調停・最終印・反証・買い目設計"]
+    O --> S1["Stage 1: keiba-researcher<br/>検索＋fetch_verified_source.py で一次情報収集"]
+    S1 --> FC["Stage 1.5: keiba-fact-checker<br/>独立ダブルチェック＋fact_ledger_validator.py"]
+    FC --> P1["keiba-pace-analyst<br/>脚質・隊列・展開ペース（台帳ロック）"]
+    FC --> P2["keiba-weather-track-pedigree<br/>競馬場/距離実績・天候馬場・血統（台帳ロック）"]
+    FC --> P3["keiba-form-jockey-training<br/>絶対能力・条件替わり・調教・騎手（台帳ロック）"]
+    FC --> P4["keiba-odds-value-critic<br/>オッズ期待値・危険馬・穴馬・死角（台帳ロック）"]
+    P1 --> S3["Stage 3: keiba-betting-strategist<br/>整合性監査・見解調停・最終印・買い目設計"]
     P2 --> S3
     P3 --> S3
     P4 --> S3
     S3 --> CALC["bet_calculator.py<br/>100円単位配分・合成オッズ・トリガミ検証"]
-    CALC --> OUT["最終レポート（根拠＋推奨買い目＋免責事項）"]
+    CALC --> OUT["最終レポート（根拠＋買い目＋監査サマリー＋免責）"]
 ```
 
-## 特徴とガードレール
+## 特徴とガードレール（4層ハルシネーション防御）
 
+- **4層ファクトチェック＆台帳ロック**：
+  1. `fetch_verified_source.py`：気象庁公式JSON・JRA公式・netkeiba 生ページを直接取得し、検索スニペット誤読を防止。
+  2. `keiba-fact-checker`（Stage 1.5）：Stage 1 の調査ブリーフを独立コンテキストで批判的にダブルチェック（開催年・馬番・着度数・騎手・オッズの誤記訂正・降格）。
+  3. `fact_ledger_validator.py`：出典URL/原文抜粋欠落や「〜程度」「〜付近」「約〜」等の曖昧表現を機械検知し、自動的に `未確認` へ降格。
+  4. **確定台帳ロック**：Stage 2 の4専門家は `read_file` のみ許可し、検証済みファクト台帳以外の数値を補完できない構成を採用。
 - **馬毎の競馬場・距離実績とコース適性**: 当該競馬場・当該距離・同コースの着度数実績と、血統・条件替わり（好転／割引）を掛け合わせて適性を評価します（`初コース`・`初距離`・`未確認`を区別）。
 - **天候・馬場バイアスの重視**: 降水予報・風・クッション値・含水率・コース替わりに加え、当日の天候悪化時シナリオ（良 vs 道悪）まで提示します。
 - **反証（デビルズアドボケート）**: 本命馬 `◎` や上位人気馬の「死角・負ける条件」を必ず明記します。
@@ -84,6 +90,7 @@ flowchart TD
 ├── rules/AGENTS.md
 ├── agents/
 │   ├── keiba-researcher.md
+│   ├── keiba-fact-checker.md
 │   ├── keiba-pace-analyst.md
 │   ├── keiba-weather-track-pedigree.md
 │   ├── keiba-form-jockey-training.md
@@ -93,9 +100,14 @@ flowchart TD
     ├── SKILL.md
     ├── workflows/predict_race.py
     ├── references/report_template.md
-    └── scripts/bet_calculator.py
+    └── scripts/
+        ├── fetch_verified_source.py
+        ├── fact_ledger_validator.py
+        └── bet_calculator.py
 tests/
-└── test_bet_calculator.py
+├── test_bet_calculator.py
+├── test_fact_ledger_validator.py
+└── test_fetch_verified_source.py
 ```
 
 ## 検証コマンド

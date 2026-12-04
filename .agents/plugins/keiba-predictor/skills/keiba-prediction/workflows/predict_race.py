@@ -1,4 +1,4 @@
-"""Dynamic Antigravity workflow for multi-agent horse race prediction."""
+"""Dynamic Antigravity workflow for 4-stage anti-hallucination horse race prediction."""
 
 from pathlib import Path
 
@@ -14,9 +14,10 @@ use_self_fallback = bool(args.get("use_self_fallback", False))
 ws_root = Path(WORKSPACES[0]) if WORKSPACES else Path.cwd()
 plugin_root = ws_root / ".agents" / "plugins" / "keiba-predictor"
 agents_dir = plugin_root / "agents"
-calc_script = (
-    plugin_root / "skills" / "keiba-prediction" / "scripts" / "bet_calculator.py"
-)
+scripts_dir = plugin_root / "skills" / "keiba-prediction" / "scripts"
+fetch_script = scripts_dir / "fetch_verified_source.py"
+validator_script = scripts_dir / "fact_ledger_validator.py"
+calc_script = scripts_dir / "bet_calculator.py"
 report_template = (
     plugin_root / "skills" / "keiba-prediction" / "references" / "report_template.md"
 )
@@ -57,18 +58,52 @@ research_prompt = f"""対象レースのリサーチと気象・馬場コンデ�
 - 補足条件: {extra_notes or "なし"}
 
 ## 指示
-Web検索（search_web）で出馬表、天候予報（雨・風・降水確率）、発表馬場状態、クッション値・含水率、コース替わり・直近トラックバイアス、近走成績・**馬毎の開催競馬場別・距離別・当該コース×距離の過去実績（初コース/初距離/未確認を区別）**・追い切り・血統（父・母父）・想定オッズを出典URL付きで収集し、事実ベースの調査ブリーフ（race_brief）を返してください。確認できない項目は推測せず必ず「未確認」と明記してください。
+1. Web検索（search_web）と一次ソース取得スクリプト（`{fetch_script}`）を組み合わせて、出馬表、天候予報（開催競馬場の気象庁JSONを `--jma-venue` で直接取得）、発表馬場状態、クッション値・含水率、コース替わり・直近トラックバイアス、近走成績・**馬毎の開催競馬場別・距離別・当該コース×距離の過去実績（初コース/初距離/未確認を区別）**・追い切り・血統（父・母父）・想定オッズを収集してください。
+2. 可能な限り JRA公式／netkeiba 等のURLに対して `python -X utf8 "{fetch_script}" --url "<URL>" --format markdown` を実行し、生データを確認してください。
+3. 「〜程度」「〜付近」「おそらく」「約〜」などの曖昧な丸め表現は禁止です。確認できない項目は推測せず必ず「未確認」とし、すべての事実に出典URLと短い根拠抜粋を添えて `raw_race_brief` を返してください。
 {research_role_block}"""
 
-race_brief = await agent(
+raw_race_brief = await agent(
     prompt=research_prompt,
     schema={"type": "string"},
     role="リサーチ＆気象・馬場収集",
     type_name=_agent_type("keiba-researcher"),
 )
-log("Stage 1 完了: race_brief を取得しました。")
+log("Stage 1 完了: raw_race_brief を取得しました。")
 
-phase("Stage 2: 4専門サブエージェント並列分析")
+phase("Stage 1.5: 独立ファクトチェック＆ダブルチェック監査")
+checker_extra = _agent_instructions("keiba-fact-checker.md")
+checker_role_block = f"\n## 役割定義\n{checker_extra}\n" if checker_extra else ""
+
+checker_prompt = f"""あなたは独立ファクトチェッカー兼監査官（Stage 1.5）です。
+以下の Stage 1 調査ブリーフ（`raw_race_brief`）に含まれる全事実を批判的にダブルチェックし、誤記の訂正・根拠不十分データの `未確認` 降格・機械検証を行って、確定ファクト台帳（`verified_race_brief`）および監査ログ（`fact_audit_report`）を作成してください。
+
+## 対象条件
+- 対象レース・質問: {race_query}
+- 補足条件: {extra_notes or "なし"}
+
+## 必須検証プロセス
+1. 開催競馬場の気象庁公式予報を `run_command` で直接取得し照合すること：
+   `python -X utf8 "{fetch_script}" --jma-venue <競馬場名> --format markdown`
+2. 重要なJRA公式／netkeiba URLを `fetch_verified_source.py --url "<URL>" --format markdown` や独立 `search_web` で照合し、対象年・開催日・全出走馬の枠/馬番/騎手/斤量・父/母父・競馬場別/距離別着度数に前年混同や取り違えがないか確認すること。
+3. 「〜程度」「〜付近」などの曖昧な記述や一次裏付けのない数値は容赦なく `未確認` に降格すること。
+4. 検証後の主要ファクト台帳JSONを作成し、必ず `run_command` で機械検証＆サニタイズを実行すること：
+   `python -X utf8 "{validator_script}" --stdin --sanitize --format markdown`
+5. 出力は必ず「### 第1部：確定ファクト台帳（verified_race_brief）」と「### 第2部：ファクトチェック監査ログ（fact_audit_report）」の2部構成にすること。
+{checker_role_block}
+## Stage 1 調査ブリーフ (raw_race_brief)
+{raw_race_brief}
+"""
+
+verified_package = await agent(
+    prompt=checker_prompt,
+    schema={"type": "string"},
+    role="独立ファクトチェック・ダブルチェック監査",
+    type_name=_agent_type("keiba-fact-checker"),
+)
+log("Stage 1.5 完了: 確定ファクト台帳と監査ログを生成しました。")
+
+phase("Stage 2: 4専門サブエージェント並列分析（確定台帳ロック）")
 
 specialists = [
     (
@@ -101,7 +136,7 @@ specialists = [
 def _build_specialist_prompt(agent_file: str, title: str, job_desc: str) -> str:
     extra = _agent_instructions(agent_file)
     role_block = f"\n## 役割定義\n{extra}\n" if extra else ""
-    return f"""あなたは「{title}」の専門アナリストです。以下の Stage 1 調査ブリーフをもとに専門分析を行ってください。
+    return f"""あなたは「{title}」の専門アナリストです。以下の Stage 1.5 確定ファクト台帳（`verified_race_brief`）**のみ**を事実ソースとして専門分析を行ってください。
 
 ## 対象条件
 - 対象レース・質問: {race_query}
@@ -109,12 +144,13 @@ def _build_specialist_prompt(agent_file: str, title: str, job_desc: str) -> str:
 - 希望券種・スタンス: {bet_preferences}
 - 補足条件: {extra_notes or "なし"}
 
-## ミッション
-{job_desc}
-必要があれば追加で search_web を実行して事実を補足してください。確認できない項目を創作せず、必ず「未確認」と明記してください。
+## 厳守事項（確定ファクト台帳ロック）
+- ミッション：{job_desc}
+- 台帳に記載されていない着度数・血統・時計・馬体重・オッズ・過去走を記憶や推測で補完しないこと。
+- 台帳で「未確認」とされた項目は、分析でもそのまま「未確認」として扱うこと。
 {role_block}
-## Stage 1 調査ブリーフ (race_brief)
-{race_brief}
+## Stage 1.5 確定ファクト台帳 ＆ 監査ログ
+{verified_package}
 """
 
 
@@ -136,7 +172,7 @@ strategist_extra = _agent_instructions("keiba-betting-strategist.md")
 strategist_role_block = f"\n## 役割定義\n{strategist_extra}\n" if strategist_extra else ""
 
 strategist_prompt = f"""あなたはチーフ予想家兼ベッティング・ストラテジストです。
-以下の Stage 1 調査ブリーフおよび Stage 2 の4専門アナリストのレポートを統合し、プロが見ても納得できる最終予想レポートと推奨買い目を作成してください。
+以下の Stage 1.5 確定ファクト台帳・監査ログ、および Stage 2 の4専門アナリストのレポートを統合し、プロが見ても納得できる最終予想レポートと推奨買い目を作成してください。
 
 ## ユーザー指定条件
 - 対象レース・質問: {race_query}
@@ -145,16 +181,16 @@ strategist_prompt = f"""あなたはチーフ予想家兼ベッティング・�
 - 補足条件: {extra_notes or "なし"}
 
 ## 必須実行手順
-1. read_file でテンプレート `{report_template}` を確認し、その8セクション構成に従って出力を作成すること。
-2. 出走馬・買い目が組める場合は、必ず run_command で以下を実行し、投資配分（100円単位）・予算内収支・合成オッズ・トリガミ判定を決定論的に検証すること:
+1. read_file でテンプレート `{report_template}` を確認し、その8セクション構成（第7章のファクトチェック監査サマリーを含む）に従って出力を作成すること。
+2. **事実整合性ゲート**：Stage 2 の各分析で引用された数値や実績が `verified_race_brief` に存在するか最終照合し、台帳に根拠がない記述や曖昧表現（「〜程度」等）は必ず除外するか「未確認／要当日確認」に直すこと。
+3. 出走馬・買い目が組める場合は、必ず run_command で以下を実行し、投資配分（100円単位）・予算内収支・合成オッズ・トリガミ判定を決定論的に検証すること：
    `python -X utf8 "{calc_script}" --stdin --format markdown --strict`
-   （または JSON ファイルを渡さず PowerShell からパイプ等で `--stdin` 実行する。予算超過や意図しないトリガミが出た場合は買い目・配分を見直して再実行すること）
-3. 架空レースや出馬表未確定で買い目が組めない場合は、捏造せず誠実に未確認事項を報告し、免責事項を付すこと。
-4. 的中保証表現は禁止し、末尾に免責事項を必ず含めること。
+4. 架空レースや出馬表未確定で買い目が組めない場合は、捏造せず誠実に未確認事項を報告し、免責事項を付すこと。
+5. 的中保証表現は禁止し、末尾に免責事項を必ず含めること。
 {strategist_role_block}
 ---
-### [Stage 1] 調査ブリーフ (race_brief)
-{race_brief}
+### [Stage 1.5] 確定ファクト台帳 ＆ ファクトチェック監査ログ
+{verified_package}
 
 ---
 ### [Stage 2-1] 展開・ペース分析
