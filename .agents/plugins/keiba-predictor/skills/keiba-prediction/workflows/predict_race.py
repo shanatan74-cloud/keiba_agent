@@ -16,8 +16,10 @@ plugin_root = ws_root / ".agents" / "plugins" / "keiba-predictor"
 agents_dir = plugin_root / "agents"
 scripts_dir = plugin_root / "skills" / "keiba-prediction" / "scripts"
 fetch_script = scripts_dir / "fetch_verified_source.py"
+bundle_script = scripts_dir / "fetch_race_bundle.py"
 validator_script = scripts_dir / "fact_ledger_validator.py"
 calc_script = scripts_dir / "bet_calculator.py"
+eval_script = scripts_dir / "evaluate_results.py"
 report_template = (
     plugin_root / "skills" / "keiba-prediction" / "references" / "report_template.md"
 )
@@ -58,8 +60,9 @@ research_prompt = f"""対象レースのリサーチと気象・馬場コンデ�
 - 補足条件: {extra_notes or "なし"}
 
 ## 指示
-1. Web検索（search_web）と一次ソース取得スクリプト（`{fetch_script}`）を組み合わせて、出馬表、天候予報（開催競馬場の気象庁JSONを `--jma-venue` で直接取得）、発表馬場状態、クッション値・含水率、コース替わり・直近トラックバイアス、近走成績・**馬毎の開催競馬場別・距離別・当該コース×距離の過去実績（初コース/初距離/未確認を区別）**・追い切り・血統（父・母父）・想定オッズを収集してください。
-2. 可能な限り JRA公式／netkeiba 等のURLに対して `python -X utf8 "{fetch_script}" --url "<URL>" --format markdown` を実行し、生データを確認してください。
+1. まず `search_web` 等で対象レースの netkeiba 12桁 `race_id` を特定し、最優先で決定論的バッチ取得ツールを実行して出馬表・全馬過去戦績集計（競馬場/距離/同条件/左右回り/道悪/着差/上り3F/PCI/隠れ好走）・当日先行レースバイアス・気象庁JSON・リアルタイム公式オッズを一括取得してください：
+   `python -X utf8 "{bundle_script}" --race-id <race_id> --include-odds --include-earlier-races --format markdown`
+2. `search_web` と `{fetch_script}` は定性情報（血統・父/母父、追い切りタイム/評価、馬具変更、陣営コメント、JRA公式クッション値/含水率、コース替わり）の補足収集に集中させてください（地方等でバッチ未対応時は `{fetch_script}` ＋ `search_web` で収集）。
 3. 「〜程度」「〜付近」「おそらく」「約〜」などの曖昧な丸め表現は禁止です。確認できない項目は推測せず必ず「未確認」とし、すべての事実に出典URLと短い根拠抜粋を添えて `raw_race_brief` を返してください。
 {research_role_block}"""
 
@@ -148,6 +151,7 @@ def _build_specialist_prompt(agent_file: str, title: str, job_desc: str) -> str:
 - ミッション：{job_desc}
 - 台帳に記載されていない着度数・血統・時計・馬体重・オッズ・過去走を記憶や推測で補完しないこと。
 - 台帳で「未確認」とされた項目は、分析でもそのまま「未確認」として扱うこと。
+- **必須出力**：分析末尾に必ず担当観点の「定量スコア表（主要評価馬 0〜100点＋1行根拠）」をMarkdown表で出力すること。
 {role_block}
 ## Stage 1.5 確定ファクト台帳 ＆ 監査ログ
 {verified_package}
@@ -181,12 +185,14 @@ strategist_prompt = f"""あなたはチーフ予想家兼ベッティング・�
 - 補足条件: {extra_notes or "なし"}
 
 ## 必須実行手順
-1. read_file でテンプレート `{report_template}` を確認し、その8セクション構成（第7章のファクトチェック監査サマリーを含む）に従って出力を作成すること。
+1. read_file でテンプレート `{report_template}` を確認し、その8セクション構成（第3章の定量スコア統合表、第7章のファクトチェック監査サマリーを含む）に従って出力を作成すること。
 2. **事実整合性ゲート**：Stage 2 の各分析で引用された数値や実績が `verified_race_brief` に存在するか最終照合し、台帳に根拠がない記述や曖昧表現（「〜程度」等）は必ず除外するか「未確認／要当日確認」に直すこと。
-3. 出走馬・買い目が組める場合は、必ず run_command で以下を実行し、投資配分（100円単位）・予算内収支・合成オッズ・トリガミ判定を決定論的に検証すること：
-   `python -X utf8 "{calc_script}" --stdin --format markdown --strict`
-4. 架空レースや出馬表未確定で買い目が組めない場合は、捏造せず誠実に未確認事項を報告し、免責事項を付すこと。
-5. 的中保証表現は禁止し、末尾に免責事項を必ず含めること。
+3. **3連単1〜2候補の必須化＆実オッズ照会**：買い目には**必ず `3連単` を1〜2点含めること（`3連複` と同じ3頭構成の重複を許容）**。`race_id` が判明しており発売中／確定済みなら `python -X utf8 "{bundle_script}" --race-id <race_id> --lookup-odds "券種:買い目"` で実オッズを確認すること。
+4. 出走馬・買い目が組める場合は、4専門家の定量スコアから推定確率 `est_prob` を設定し、必ず run_command で以下を実行して投資配分（`kelly`/`dutch`/`manual`・100円単位）・EV・予算内収支・合成オッズ・トリガミ・3連単点数・3連複重複を検証すること：
+   `python -X utf8 "{calc_script}" --stdin --format markdown --strict --require-trifecta`
+5. 確定実レース（12桁 `race_id` あり）で買い目を組んだ場合は、必ず `python -X utf8 "{eval_script}" record --stdin` で予想履歴（`history/predictions.jsonl`）を自動保存すること。
+6. 架空レースや出馬表未確定で買い目が組めない場合は、捏造せず誠実に未確認事項を報告し、免責事項を付すこと。
+7. 的中保証表現は禁止し、末尾に免責事項を必ず含めること。
 {strategist_role_block}
 ---
 ### [Stage 1.5] 確定ファクト台帳 ＆ ファクトチェック監査ログ

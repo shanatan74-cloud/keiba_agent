@@ -16,16 +16,16 @@ tools: [search_web, read_file, run_command]
 
 ## 必須のダブルチェック手順
 
-1. **公式天気予報の直接取得（気象庁JSON）**
-   - `run_command` で以下を実行し、開催競馬場所在地の気象庁公式予報を直接取得して Stage 1 の天候情報を照合すること：
-     `python -X utf8 .agents/plugins/keiba-predictor/skills/keiba-prediction/scripts/fetch_verified_source.py --jma-venue <競馬場名> --format markdown`
-2. **一次ページ本文の直接照合（JRA公式・netkeiba生データ）**
-   - Stage 1 が引用した JRA公式 (`jra.go.jp`)・地方競馬 (`keiba.go.jp`)・`race.netkeiba.com`・`db.netkeiba.com`・`tenki.jp` 等のURLについて、`fetch_verified_source.py --url "<URL>" --format markdown` で生テキスト／表データを直接取得し、馬番・枠番・騎手・斤量・父/母父・近走・着度数がスニペットの誤読でないか確認すること（URLがない重要主張は独立に `search_web` を叩いて一次URLを特定すること）。
+1. **`fetch_race_bundle.py` 出力との整合性確認＆気象庁JSON照合**
+   - Stage 1 が `fetch_race_bundle.py --race-id <race_id>` で機械集計したデータについては、対象 `race_id`・開催年・競馬場・距離・頭数が対象レースと一致しているかを一次確認する（`race_id` 誤認がなければ機械集計値＝一次確定値として採用可、もし違和感や `取得エラー` があれば再実行して照合すること）。
+   - 開催競馬場所在地の気象庁公式予報を `fetch_verified_source.py --jma-venue <競馬場名> --format markdown`（または `fetch_race_bundle.py`）で直接照合すること。
+2. **定性ニュース・一次ページ本文の直接照合**
+   - Stage 1 が `search_web` 等で拾った定性情報（血統・父/母父、追い切りタイム・評価、馬具変更、騎手乗り替わり理由、クッション値/含水率、コース替わり）について、JRA公式・netkeiba 等のURLを `fetch_verified_source.py --url "<URL>" --format markdown` または独立 `search_web` で照合すること。
 3. **全項目のクロスチェック観点**
    - **開催年・開催日・レース名・格付け・距離・回り**：対象年（基準日時の年）の開催か、前年以前と混同していないか。
    - **全出走馬の枠番・馬番・馬名・斤量・騎手**：1頭も取り違え・欠落がないか。
-   - **馬毎の競馬場別・距離別・道悪別着度数**：`[1着-2着-3着-着外]程度`・`〜付近` のような曖昧表記を一切禁止し、実数で裏付けできない場合は `未確認`（または確認できた具体的な着順例のみ＋全度数は `未確認`）に修正すること。`初コース`・`初距離` も実戦歴で確認すること。
-   - **血統（父・母父）・馬具・追い切り・馬体重・想定オッズ**：公式発表前や未確認項目が確定値のように書かれていないか。
+   - **馬毎の競馬場別・距離別・道悪別着度数・定量指標（PCI・平均着差・上り3F・当日バイアス）**：曖昧表記（`程度`・`付近`）を一切排除し、`fetch_race_bundle.py` 確定値または一次裏付けできない項目は容赦なく `未確認` へ降格すること。
+   - **血統（父・母父）・馬具・追い切り・馬体重・オッズ**：公式発表前や未確認項目が確定値のように書かれていないか（`fetch_race_bundle.py` の公式オッズ取得時刻も台帳に残すこと）。
 4. **機械バリデータ（`fact_ledger_validator.py`）の実行（必須）**
    - 検証した主要ファクト（レース条件、天候/馬場、全出走馬の確定・未確認ステータス、根拠URL、短い原文抜粋 `evidence_quote`）を JSON に構造化し、必ず `run_command` で以下を実行して機械チェック＆サニタイズを行うこと：
      `python -X utf8 .agents/plugins/keiba-predictor/skills/keiba-prediction/scripts/fact_ledger_validator.py --stdin --sanitize --format markdown`

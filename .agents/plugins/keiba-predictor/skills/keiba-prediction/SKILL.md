@@ -47,12 +47,19 @@ description: >-
    - `TypeName="keiba-odds-value-critic"`（Role: `"オッズ期待値・反証批評"`）
 4. **Stage 3**: 4つの分析結果が出揃ったら `TypeName="keiba-betting-strategist"`（Role: `"統合予想・買い目資金管理"`）を起動し、確定台帳との整合性監査を行った上で `references/report_template.md` 準拠の最終レポートと `scripts/bet_calculator.py` による資金検証済み買い目を生成させる。
 
+4. **4つの定量強化 ＆ 結果PDCA手順（v2.0.0）**
+   - Stage 1 では `fetch_race_bundle.py --race-id <id> --include-odds --include-earlier-races` を優先し、全馬戦績・PCI・隠れ好走・当日トラックバイアス・リアルタイムオッズを機械集計する。
+   - Stage 2 の4専門家は `verified_race_brief` のみ（`tools: [read_file]` ロック）を参照し、必ず各観点の `0〜100点定量スコア表` を出力する。
+   - Stage 3 は `fetch_race_bundle.py --lookup-odds` で候補組み合わせの実オッズを取得し、**`3連単` を1〜2候補（`3連複` との同一3頭重複許容）必ず含め**、`bet_calculator.py --require-trifecta`（`kelly` / `dutch` / `manual`＋`est_prob` EV算出）で検証した上で、`evaluate_results.py record` により `history/predictions.jsonl` へ自動記録する。
+   - レース結果確定後やユーザーから収支まとめ・振り返り依頼があった場合は、`evaluate_results.py settle` / `summary` で自動照合・通算ROI・Brier Score 集計を行う。
+
 ## Step 4: 最終出力前のオーケストレーター検品チェックリスト
 
-ユーザーへ回答を返す前に、以下5点を必ず確認する：
+ユーザーへ回答を返す前に、以下6点を必ず確認する：
 
-1. **5大根拠の網羅**: ①天候・馬場バイアス見解、②展開・ペース予測、③馬毎の開催競馬場・距離実績に基づく適性／血統・能力/調教/騎手・オッズ期待値の分析、④印（◎○▲△☆）と死角・反証、⑤参照ソースURL、がすべて揃っているか。
-2. **買い目の数値整合性**: 合計投資額が予算以内（100円単位）であり、`bet_calculator.py` による合成オッズ・トリガミ判定と矛盾がないか。
+1. **5大根拠＋定量スコアの網羅**: ①天候・馬場バイアス・当日先行レース傾向、②展開・ペース（PCI含む）、③馬毎の競馬場/距離実績・血統・能力/調教/騎手・オッズ期待値の分析＋4専門家定量スコア統合表、④印（◎○▲△☆）と死角・反証、⑤参照ソースURL、がすべて揃っているか。
+2. **3連単1〜2候補＆買い目の数値整合性**: `3連単` が1〜2点含まれているか（`3連複` 重複許容）、合計投資額が予算以内（100円単位）であり、`bet_calculator.py --require-trifecta` によるEV・合成オッズ・トリガミ判定と矛盾がないか。
 3. **ハルシネーション抑止（4層防御確認）**: Stage 1.5（`keiba-fact-checker` + `fetch_verified_source.py` + `fact_ledger_validator.py`）のダブルチェックが実施され、未確認情報や曖昧表現（「〜程度」「〜付近」等）が `未確認／要当日確認` に降格されているか、および第7章にファクトチェック監査サマリーが記載されているか。
 4. **天候コンティンジェンシー**: 当日の雨量・馬場悪化時の切り替えプランが明記されているか。
-5. **免責事項**: 断定的な的中保証表現がなく、末尾に免責事項が付与されているか。
+5. **予想履歴保存**: 実在の確定 `race_id` の場合、`history/predictions.jsonl` へ記録されているか。
+6. **免責事項**: 断定的な的中保証表現がなく、末尾に免責事項が付与されているか。

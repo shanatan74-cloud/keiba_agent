@@ -200,6 +200,64 @@ class BetCalculatorTestCase(unittest.TestCase):
         self.assertIn("合成オッズ", md)
         self.assertIn("合計投資額 / 予算", md)
 
+    def test_ev_and_fractional_kelly_allocation(self) -> None:
+        plan = {
+            "budget": 10000,
+            "allocation_mode": "kelly",
+            "kelly_fraction": 0.25,
+            "tickets": [
+                {"type": "馬連", "selection": "11-12", "odds": 7.5, "est_prob": 0.20, "note": "期待値◎"},
+                {"type": "3連複", "selection": "4-11-12", "odds": 48.2, "est_prob": 0.04, "note": "中穴"},
+                {"type": "3連単", "selection": "11->12->4", "odds": 122.4, "est_prob": 0.015, "note": "重複ブースト"},
+                {"type": "ワイド", "selection": "1-2", "odds": 4.0, "est_prob": 0.15, "note": "EV不足"},
+            ],
+        }
+        res = bet_calculator.evaluate_bet_plan(plan)
+        self.assertTrue(res["budget_ok"])
+        self.assertLessEqual(res["total_stake"], 10000)
+        self.assertEqual(res["tickets"][3]["stake"], 0)
+        self.assertGreater(res["tickets"][0]["stake"], 0)
+        self.assertGreater(res["portfolio_ev"], 1.0)
+        self.assertTrue(any("期待値(EV)基準未達" in w for w in res["warnings"]))
+        md = bet_calculator.format_markdown(res)
+        self.assertIn("推定確率 | EV", md)
+
+    def test_trifecta_requirement_and_trio_overlap_allowed(self) -> None:
+        good_plan = {
+            "budget": 3000,
+            "allocation_mode": "manual",
+            "tickets": [
+                {"type": "馬連", "selection": "11-12", "odds": 7.5, "stake": 1500},
+                {"type": "3連複", "selection": "4-11-12", "odds": 48.2, "stake": 1000},
+                {"type": "3連単", "selection": "11->12->4", "odds": 122.4, "stake": 500},
+            ],
+        }
+        res = bet_calculator.evaluate_bet_plan(good_plan, require_trifecta=True)
+        self.assertTrue(res["budget_ok"])
+        self.assertEqual(res["trifecta_count"], 1)
+        self.assertEqual(len(res["trio_trifecta_overlaps"]), 1)
+        self.assertTrue(any("重複を許容" in n for n in res["notes"]))
+
+        # Missing trifecta must fail when require_trifecta=True
+        missing_tri = {
+            "budget": 3000,
+            "allocation_mode": "manual",
+            "tickets": [{"type": "馬連", "selection": "11-12", "odds": 7.5, "stake": 3000}],
+        }
+        bad = bet_calculator.evaluate_bet_plan(missing_tri, require_trifecta=True)
+        self.assertFalse(bad["budget_ok"])
+        self.assertTrue(any("3連単" in e for e in bad["errors"]))
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--stdin", "--format", "json", "--strict", "--require-trifecta"],
+            input=json.dumps(missing_tri, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
