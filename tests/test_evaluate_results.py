@@ -121,6 +121,55 @@ class EvaluateResultsTestCase(unittest.TestCase):
             self.assertEqual(summary["by_mark"]["◎"]["top2"], 1)
             self.assertEqual(summary["by_mark"]["☆"]["top3"], 1)
 
+    def test_win5_record_settle_and_summary_e2e(self) -> None:
+        win5_res = {
+            "target_date": "2026-12-06",
+            "winning_horse_nos": [4, 3, 9, 1, 11],
+            "winning_popularities": [11, 1, 3, 3, 1],
+            "payout_yen": 2_847_590,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            w5_hist = Path(tmpdir) / "win5_predictions.jsonl"
+            rec_hit = {
+                "target_date": "20261206",
+                "formations": [{"name": "本線", "leg_picks": [[4, 2], [3], [9], [1, 8], [11]]}],
+                "legs": [
+                    {"est_win_probs": {"4": 0.15, "2": 0.25}},
+                    {"est_win_probs": {"3": 0.30}},
+                    {"est_win_probs": {"9": 0.22}},
+                    {"est_win_probs": {"1": 0.20, "8": 0.20}},
+                    {"est_win_probs": {"11": 0.45}},
+                ],
+            }
+            rec_miss = {
+                "target_date": "2026-12-13",
+                "formations": [{"name": "惜敗", "leg_picks": [[4], [3], [9], [1], [12]]}],
+                "legs": [{"est_win_probs": {"4": 0.2}} for _ in range(5)],
+            }
+            er.record_win5_prediction(rec_hit, w5_hist)
+            er.record_win5_prediction(rec_miss, w5_hist)
+            records = er.load_history(w5_hist)
+            self.assertEqual(len(records), 2)
+
+            records[0]["settlement"] = er.evaluate_win5_record(records[0], win5_res)
+            records[1]["settlement"] = er.evaluate_win5_record(
+                records[1],
+                {"target_date": "2026-12-13", "winning_horse_nos": [4, 3, 9, 1, 11], "payout_yen": 1_000_000},
+            )
+            er.save_history(w5_hist, records)
+
+            summary = er.summarize_win5_history(er.load_history(w5_hist))
+            self.assertEqual(summary["settled_events"], 2)
+            self.assertEqual(summary["win5_hits"], 1)
+            self.assertEqual(summary["near_miss_4_of_5"], 1)
+            self.assertEqual(summary["total_stake"], 500)  # 400 + 100
+            self.assertEqual(summary["total_return"], 2_847_590)
+            self.assertEqual(summary["per_leg_hit_rate_pct"]["WIN1"], 100.0)
+            self.assertEqual(summary["per_leg_hit_rate_pct"]["WIN5"], 50.0)
+            self.assertIsNotNone(summary["avg_brier_score"])
+            md = er.format_win5_summary_markdown(summary)
+            self.assertIn("WIN5 通算パフォーマンス＆回収率サマリー", md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 import re
@@ -35,6 +36,11 @@ try:
     import fetch_race_bundle as frb  # type: ignore[no-redef]
 except ImportError:
     frb = _load_sibling("fetch_race_bundle")
+
+try:
+    import fetch_win5_bundle as fwb  # type: ignore[no-redef]
+except ImportError:
+    fwb = _load_sibling("fetch_win5_bundle")
 
 
 PAYOUT_CLASS_MAP: dict[str, str] = {
@@ -73,6 +79,14 @@ def _default_history_path() -> Path:
         if (parent / ".agents").is_dir():
             return parent / "history" / "predictions.jsonl"
     return Path.cwd() / "history" / "predictions.jsonl"
+
+
+def _default_win5_history_path() -> Path:
+    resolved = Path(__file__).resolve()
+    for parent in resolved.parents:
+        if (parent / ".agents").is_dir():
+            return parent / "history" / "win5_predictions.jsonl"
+    return Path.cwd() / "history" / "win5_predictions.jsonl"
 
 
 def _strip_tags(fragment: str) -> str:
@@ -420,6 +434,224 @@ def format_settlement_markdown(s: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _normalize_win5_date(raw_date: str) -> str:
+    digits = re.sub(r"[^0-9]", "", str(raw_date or ""))
+    if len(digits) == 8:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}"
+    return str(raw_date or "").strip()
+
+
+def record_win5_prediction(
+    record: dict[str, Any], history_path: Path, overwrite: bool = False
+) -> dict[str, Any]:
+    """Append or replace a WIN5 prediction record in win5_predictions.jsonl."""
+    t_date = _normalize_win5_date(str(record.get("target_date", "")))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", t_date):
+        raise ValueError("WIN5 record には YYYY-MM-DD または YYYYMMDD の target_date が必要です。")
+
+    entry = dict(record)
+    entry["target_date"] = t_date
+    entry.setdefault("prediction_id", uuid.uuid4().hex[:12])
+    entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
+
+    existing = load_history(history_path)
+    if overwrite:
+        existing = [r for r in existing if _normalize_win5_date(str(r.get("target_date", ""))) != t_date]
+    existing.append(entry)
+    save_history(history_path, existing)
+    return entry
+
+
+def _extract_win5_leg_picks(record: dict[str, Any]) -> list[set[int]]:
+    """Return 5 sets of selected horse_no per leg (union across formations or legs)."""
+    picks_by_leg: list[set[int]] = [set() for _ in range(5)]
+    formations = record.get("formations")
+    if isinstance(formations, list) and formations:
+        for f in formations:
+            lp = f.get("leg_picks")
+            if isinstance(lp, list) and len(lp) == 5:
+                for k in range(5):
+                    for h in lp[k]:
+                        picks_by_leg[k].add(int(h))
+        return picks_by_leg
+
+    legs = record.get("legs")
+    if isinstance(legs, list) and len(legs) == 5:
+        for k, leg in enumerate(legs):
+            for h in leg.get("selected_horses") or []:
+                picks_by_leg[k].add(int(h))
+    return picks_by_leg
+
+
+def _check_win5_combo_hit(record: dict[str, Any], winners: list[int]) -> bool:
+    """Verify whether the exact 5-horse winning tuple is covered by recorded formations/legs."""
+    if len(winners) != 5:
+        return False
+    w_tuple = tuple(int(x) for x in winners)
+    formations = record.get("formations")
+    if isinstance(formations, list) and formations:
+        for f in formations:
+            lp = f.get("leg_picks")
+            if isinstance(lp, list) and len(lp) == 5:
+                if all(w_tuple[k] in {int(x) for x in lp[k]} for k in range(5)):
+                    return True
+        return False
+
+    legs = record.get("legs")
+    if isinstance(legs, list) and len(legs) == 5:
+        return all(w_tuple[k] in {int(x) for x in (legs[k].get("selected_horses") or [])} for k in range(5))
+    return False
+
+
+def evaluate_win5_record(record: dict[str, Any], win5_result: dict[str, Any]) -> dict[str, Any]:
+    """Settle a WIN5 prediction record against official netkeiba WIN5 outcome & payout."""
+    winners = [int(x) for x in (win5_result.get("winning_horse_nos") or [])]
+    if len(winners) != 5:
+        raise ValueError("公式WIN5確定勝ち馬（5頭）が取得できていません。")
+
+    leg_sets = _extract_win5_leg_picks(record)
+    leg_hits = [winners[k] in leg_sets[k] for k in range(5)]
+    legs_hit_count = sum(1 for h in leg_hits if h)
+    win5_hit = _check_win5_combo_hit(record, winners)
+
+    # Calculate unique total stake if not explicitly given
+    total_stake = record.get("total_stake")
+    if not isinstance(total_stake, int) or total_stake <= 0:
+        unique_set: set[tuple[int, ...]] = set()
+        formations = record.get("formations")
+        if isinstance(formations, list) and formations:
+            for f in formations:
+                lp = f.get("leg_picks")
+                if isinstance(lp, list) and len(lp) == 5:
+                    for combo in itertools.product(*([int(x) for x in lst] for lst in lp)):
+                        unique_set.add(combo)
+            total_stake = len(unique_set) * 100
+        else:
+            cnt = 1
+            for s in leg_sets:
+                cnt *= max(1, len(s))
+            total_stake = cnt * 100
+
+    payout_yen = int(win5_result.get("payout_yen") or 0)
+    actual_return = payout_yen if win5_hit else 0
+    net_profit = actual_return - total_stake
+    roi_pct = round((actual_return / total_stake) * 100.0, 1) if total_stake > 0 else 0.0
+
+    # Win-probability Brier score across all 5 legs where est_win_probs exist
+    brier_terms: list[float] = []
+    for k, leg in enumerate(record.get("legs") or []):
+        if k >= 5:
+            break
+        est_probs = leg.get("est_win_probs") or {}
+        if isinstance(est_probs, dict):
+            for h_key, p_val in est_probs.items():
+                try:
+                    h_no = int(str(h_key))
+                    p = float(p_val)
+                    y = 1.0 if h_no == winners[k] else 0.0
+                    brier_terms.append((p - y) ** 2)
+                except (TypeError, ValueError):
+                    continue
+    brier_score = round(sum(brier_terms) / len(brier_terms), 4) if brier_terms else None
+
+    return {
+        "prediction_id": record.get("prediction_id"),
+        "target_date": _normalize_win5_date(str(record.get("target_date") or win5_result.get("target_date", ""))),
+        "settled_at": datetime.now(timezone.utc).isoformat(),
+        "winning_horse_nos": winners,
+        "winning_popularities": win5_result.get("winning_popularities", []),
+        "official_payout_yen": payout_yen,
+        "leg_hits": leg_hits,
+        "legs_hit_count": legs_hit_count,
+        "win5_hit": win5_hit,
+        "total_stake": total_stake,
+        "actual_return": actual_return,
+        "net_profit": net_profit,
+        "roi_pct": roi_pct,
+        "brier_score": brier_score,
+    }
+
+
+def summarize_win5_history(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize cumulative WIN5 ROI, 5/5 hit rate, 4/5 near-miss count, and per-leg accuracy."""
+    settled_recs = [r for r in records if isinstance(r.get("settlement"), dict)]
+    total_events = len(records)
+    settled_events = len(settled_recs)
+
+    total_stake = 0
+    total_return = 0
+    win5_hits = 0
+    near_miss_4 = 0
+    leg_hit_counts = [0, 0, 0, 0, 0]
+    briers: list[float] = []
+
+    for rec in settled_recs:
+        s = rec["settlement"]
+        total_stake += int(s.get("total_stake", 0))
+        total_return += int(s.get("actual_return", 0))
+        if s.get("win5_hit"):
+            win5_hits += 1
+        elif s.get("legs_hit_count") == 4:
+            near_miss_4 += 1
+        for k, h in enumerate(s.get("leg_hits") or []):
+            if k < 5 and h:
+                leg_hit_counts[k] += 1
+        if s.get("brier_score") is not None:
+            briers.append(float(s["brier_score"]))
+
+    per_leg_accuracy = [
+        round((c / settled_events) * 100.0, 1) if settled_events > 0 else 0.0
+        for c in leg_hit_counts
+    ]
+    return {
+        "total_recorded_events": total_events,
+        "settled_events": settled_events,
+        "pending_events": total_events - settled_events,
+        "win5_hits": win5_hits,
+        "near_miss_4_of_5": near_miss_4,
+        "win5_hit_rate_pct": round((win5_hits / settled_events) * 100.0, 1) if settled_events > 0 else 0.0,
+        "total_stake": total_stake,
+        "total_return": total_return,
+        "net_profit": total_return - total_stake,
+        "cumulative_roi_pct": round((total_return / total_stake) * 100.0, 1) if total_stake > 0 else 0.0,
+        "per_leg_hit_rate_pct": {f"WIN{k+1}": per_leg_accuracy[k] for k in range(5)},
+        "avg_brier_score": round(sum(briers) / len(briers), 4) if briers else None,
+    }
+
+
+def format_win5_settlement_markdown(s: dict[str, Any]) -> str:
+    sign = "+" if s["net_profit"] >= 0 else ""
+    win_str = "-".join(str(x) for x in s["winning_horse_nos"])
+    leg_marks = " / ".join(
+        f"WIN{k+1}:{'○' if h else '×'}" for k, h in enumerate(s["leg_hits"])
+    )
+    status = "WIN5的中！" if s["win5_hit"] else f"不的中（{s['legs_hit_count']}/5的中）"
+    lines = [
+        f"### WIN5 結果精算（`{s['target_date']}`）: **{status}**",
+        f"- **確定勝ち馬**: `{win_str}` / **公式払戻**: `{s['official_payout_yen']:,}円`",
+        f"- **レース別的中**: {leg_marks}",
+        f"- **投資合計 / 払戻合計**: `{s['total_stake']:,}円` / `{s['actual_return']:,}円`（収支 `{sign}{s['net_profit']:,}円` / 回収率 `{s['roi_pct']:.1f}%`）",
+    ]
+    if s.get("brier_score") is not None:
+        lines.append(f"- **確率キャリブレーション (Brier Score)**: `{s['brier_score']:.4f}`")
+    return "\n".join(lines)
+
+
+def format_win5_summary_markdown(summary: dict[str, Any]) -> str:
+    sign = "+" if summary["net_profit"] >= 0 else ""
+    lines = [
+        "### WIN5 通算パフォーマンス＆回収率サマリー",
+        f"- **記録回数 / 確定済 / 未確定**: {summary['total_recorded_events']}回 / {summary['settled_events']}回 / {summary['pending_events']}回",
+        f"- **5/5的中回数 / 4/5惜敗**: {summary['win5_hits']}回（{summary['win5_hit_rate_pct']:.1f}%） / {summary['near_miss_4_of_5']}回",
+        f"- **通算投資 / 通算払戻**: {summary['total_stake']:,}円 / {summary['total_return']:,}円（純損益 `{sign}{summary['net_profit']:,}円` / **回収率 `{summary['cumulative_roi_pct']:.1f}%`**）",
+        "- **対象順別 突破率**: "
+        + " / ".join(f"{k}: `{v:.1f}%`" for k, v in summary["per_leg_hit_rate_pct"].items()),
+    ]
+    if summary.get("avg_brier_score") is not None:
+        lines.append(f"- **平均 Brier Score**: `{summary['avg_brier_score']:.4f}`")
+    return "\n".join(lines)
+
+
 def format_summary_markdown(summary: dict[str, Any]) -> str:
     sign = "+" if summary["net_profit"] >= 0 else ""
     lines = [
@@ -451,6 +683,224 @@ def format_summary_markdown(summary: dict[str, Any]) -> str:
             lines.append(
                 f"| {sym} | {m['count']} | {m['win']/c*100:.1f}% | {m['top2']/c*100:.1f}% | {m['top3']/c*100:.1f}% |"
             )
+    return "\n".join(lines)
+
+
+def _normalize_win5_date(raw_date: str) -> str:
+    digits = re.sub(r"[^0-9]", "", str(raw_date or ""))
+    if len(digits) == 8:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}"
+    return str(raw_date or "").strip()
+
+
+def record_win5_prediction(
+    record: dict[str, Any], history_path: Path, overwrite: bool = False
+) -> dict[str, Any]:
+    """Append or replace a WIN5 prediction record in win5_predictions.jsonl."""
+    t_date = _normalize_win5_date(str(record.get("target_date", "")))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", t_date):
+        raise ValueError("WIN5 record には YYYY-MM-DD または YYYYMMDD の target_date が必要です。")
+
+    entry = dict(record)
+    entry["target_date"] = t_date
+    entry.setdefault("prediction_id", uuid.uuid4().hex[:12])
+    entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
+
+    existing = load_history(history_path)
+    if overwrite:
+        existing = [r for r in existing if _normalize_win5_date(str(r.get("target_date", ""))) != t_date]
+    existing.append(entry)
+    save_history(history_path, existing)
+    return entry
+
+
+def _extract_win5_leg_picks(record: dict[str, Any]) -> list[set[int]]:
+    """Return 5 sets of selected horse_no per leg (union across formations or legs)."""
+    picks_by_leg: list[set[int]] = [set() for _ in range(5)]
+    formations = record.get("formations")
+    if isinstance(formations, list) and formations:
+        for f in formations:
+            lp = f.get("leg_picks")
+            if isinstance(lp, list) and len(lp) == 5:
+                for k in range(5):
+                    for h in lp[k]:
+                        picks_by_leg[k].add(int(h))
+        return picks_by_leg
+
+    legs = record.get("legs")
+    if isinstance(legs, list) and len(legs) == 5:
+        for k, leg in enumerate(legs):
+            for h in leg.get("selected_horses") or []:
+                picks_by_leg[k].add(int(h))
+    return picks_by_leg
+
+
+def _check_win5_combo_hit(record: dict[str, Any], winners: list[int]) -> bool:
+    """Verify whether the exact 5-horse winning tuple is covered by recorded formations/legs."""
+    if len(winners) != 5:
+        return False
+    w_tuple = tuple(int(x) for x in winners)
+    formations = record.get("formations")
+    if isinstance(formations, list) and formations:
+        for f in formations:
+            lp = f.get("leg_picks")
+            if isinstance(lp, list) and len(lp) == 5:
+                if all(w_tuple[k] in {int(x) for x in lp[k]} for k in range(5)):
+                    return True
+        return False
+
+    legs = record.get("legs")
+    if isinstance(legs, list) and len(legs) == 5:
+        return all(w_tuple[k] in {int(x) for x in (legs[k].get("selected_horses") or [])} for k in range(5))
+    return False
+
+
+def evaluate_win5_record(record: dict[str, Any], win5_result: dict[str, Any]) -> dict[str, Any]:
+    """Settle a WIN5 prediction record against official netkeiba WIN5 outcome & payout."""
+    winners = [int(x) for x in (win5_result.get("winning_horse_nos") or [])]
+    if len(winners) != 5:
+        raise ValueError("公式WIN5確定勝ち馬（5頭）が取得できていません。")
+
+    leg_sets = _extract_win5_leg_picks(record)
+    leg_hits = [winners[k] in leg_sets[k] for k in range(5)]
+    legs_hit_count = sum(1 for h in leg_hits if h)
+    win5_hit = _check_win5_combo_hit(record, winners)
+
+    # Calculate unique total stake if not explicitly given
+    total_stake = record.get("total_stake")
+    if not isinstance(total_stake, int) or total_stake <= 0:
+        unique_set: set[tuple[int, ...]] = set()
+        formations = record.get("formations")
+        if isinstance(formations, list) and formations:
+            for f in formations:
+                lp = f.get("leg_picks")
+                if isinstance(lp, list) and len(lp) == 5:
+                    for combo in itertools.product(*([int(x) for x in lst] for lst in lp)):
+                        unique_set.add(combo)
+            total_stake = len(unique_set) * 100
+        else:
+            cnt = 1
+            for s in leg_sets:
+                cnt *= max(1, len(s))
+            total_stake = cnt * 100
+
+    payout_yen = int(win5_result.get("payout_yen") or 0)
+    actual_return = payout_yen if win5_hit else 0
+    net_profit = actual_return - total_stake
+    roi_pct = round((actual_return / total_stake) * 100.0, 1) if total_stake > 0 else 0.0
+
+    # Win-probability Brier score across all 5 legs where est_win_probs exist
+    brier_terms: list[float] = []
+    for k, leg in enumerate(record.get("legs") or []):
+        if k >= 5:
+            break
+        est_probs = leg.get("est_win_probs") or {}
+        if isinstance(est_probs, dict):
+            for h_key, p_val in est_probs.items():
+                try:
+                    h_no = int(str(h_key))
+                    p = float(p_val)
+                    y = 1.0 if h_no == winners[k] else 0.0
+                    brier_terms.append((p - y) ** 2)
+                except (TypeError, ValueError):
+                    continue
+    brier_score = round(sum(brier_terms) / len(brier_terms), 4) if brier_terms else None
+
+    return {
+        "prediction_id": record.get("prediction_id"),
+        "target_date": _normalize_win5_date(str(record.get("target_date") or win5_result.get("target_date", ""))),
+        "settled_at": datetime.now(timezone.utc).isoformat(),
+        "winning_horse_nos": winners,
+        "winning_popularities": win5_result.get("winning_popularities", []),
+        "official_payout_yen": payout_yen,
+        "leg_hits": leg_hits,
+        "legs_hit_count": legs_hit_count,
+        "win5_hit": win5_hit,
+        "total_stake": total_stake,
+        "actual_return": actual_return,
+        "net_profit": net_profit,
+        "roi_pct": roi_pct,
+        "brier_score": brier_score,
+    }
+
+
+def summarize_win5_history(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize cumulative WIN5 ROI, 5/5 hit rate, 4/5 near-miss count, and per-leg accuracy."""
+    settled_recs = [r for r in records if isinstance(r.get("settlement"), dict)]
+    total_events = len(records)
+    settled_events = len(settled_recs)
+
+    total_stake = 0
+    total_return = 0
+    win5_hits = 0
+    near_miss_4 = 0
+    leg_hit_counts = [0, 0, 0, 0, 0]
+    briers: list[float] = []
+
+    for rec in settled_recs:
+        s = rec["settlement"]
+        total_stake += int(s.get("total_stake", 0))
+        total_return += int(s.get("actual_return", 0))
+        if s.get("win5_hit"):
+            win5_hits += 1
+        elif s.get("legs_hit_count") == 4:
+            near_miss_4 += 1
+        for k, h in enumerate(s.get("leg_hits") or []):
+            if k < 5 and h:
+                leg_hit_counts[k] += 1
+        if s.get("brier_score") is not None:
+            briers.append(float(s["brier_score"]))
+
+    per_leg_accuracy = [
+        round((c / settled_events) * 100.0, 1) if settled_events > 0 else 0.0
+        for c in leg_hit_counts
+    ]
+    return {
+        "total_recorded_events": total_events,
+        "settled_events": settled_events,
+        "pending_events": total_events - settled_events,
+        "win5_hits": win5_hits,
+        "near_miss_4_of_5": near_miss_4,
+        "win5_hit_rate_pct": round((win5_hits / settled_events) * 100.0, 1) if settled_events > 0 else 0.0,
+        "total_stake": total_stake,
+        "total_return": total_return,
+        "net_profit": total_return - total_stake,
+        "cumulative_roi_pct": round((total_return / total_stake) * 100.0, 1) if total_stake > 0 else 0.0,
+        "per_leg_hit_rate_pct": {f"WIN{k+1}": per_leg_accuracy[k] for k in range(5)},
+        "avg_brier_score": round(sum(briers) / len(briers), 4) if briers else None,
+    }
+
+
+def format_win5_settlement_markdown(s: dict[str, Any]) -> str:
+    sign = "+" if s["net_profit"] >= 0 else ""
+    win_str = "-".join(str(x) for x in s["winning_horse_nos"])
+    leg_marks = " / ".join(
+        f"WIN{k+1}:{'○' if h else '×'}" for k, h in enumerate(s["leg_hits"])
+    )
+    status = "WIN5的中！" if s["win5_hit"] else f"不的中（{s['legs_hit_count']}/5的中）"
+    lines = [
+        f"### WIN5 結果精算（`{s['target_date']}`）: **{status}**",
+        f"- **確定勝ち馬**: `{win_str}` / **公式払戻**: `{s['official_payout_yen']:,}円`",
+        f"- **レース別的中**: {leg_marks}",
+        f"- **投資合計 / 払戻合計**: `{s['total_stake']:,}円` / `{s['actual_return']:,}円`（収支 `{sign}{s['net_profit']:,}円` / 回収率 `{s['roi_pct']:.1f}%`）",
+    ]
+    if s.get("brier_score") is not None:
+        lines.append(f"- **確率キャリブレーション (Brier Score)**: `{s['brier_score']:.4f}`")
+    return "\n".join(lines)
+
+
+def format_win5_summary_markdown(summary: dict[str, Any]) -> str:
+    sign = "+" if summary["net_profit"] >= 0 else ""
+    lines = [
+        "### WIN5 通算パフォーマンス＆回収率サマリー",
+        f"- **記録回数 / 確定済 / 未確定**: {summary['total_recorded_events']}回 / {summary['settled_events']}回 / {summary['pending_events']}回",
+        f"- **5/5的中回数 / 4/5惜敗**: {summary['win5_hits']}回（{summary['win5_hit_rate_pct']:.1f}%） / {summary['near_miss_4_of_5']}回",
+        f"- **通算投資 / 通算払戻**: {summary['total_stake']:,}円 / {summary['total_return']:,}円（純損益 `{sign}{summary['net_profit']:,}円` / **回収率 `{summary['cumulative_roi_pct']:.1f}%`**）",
+        "- **対象順別 突破率**: "
+        + " / ".join(f"{k}: `{v:.1f}%`" for k, v in summary["per_leg_hit_rate_pct"].items()),
+    ]
+    if summary.get("avg_brier_score") is not None:
+        lines.append(f"- **平均 Brier Score**: `{summary['avg_brier_score']:.4f}`")
     return "\n".join(lines)
 
 
@@ -487,6 +937,26 @@ def main(argv: list[str] | None = None) -> int:
     p_sum = sub.add_parser("summary", help="精算済み全レースの通算回収率・的中率・券種別ROIを集計")
     p_sum.add_argument("--history", default=str(_default_history_path()), help="履歴JSONLファイルパス")
     p_sum.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    p_wrec = sub.add_parser("win5-record", help="確定したWIN5予想をwin5_predictions.jsonlへ保存")
+    g_wrec = p_wrec.add_mutually_exclusive_group(required=True)
+    g_wrec.add_argument("--input-json", help="WIN5予想レコードJSONパスまたは文字列")
+    g_wrec.add_argument("--stdin", action="store_true", help="標準入力からWIN5予想JSONを読み込む")
+    p_wrec.add_argument("--history", default=str(_default_win5_history_path()), help="WIN5履歴JSONLパス")
+    p_wrec.add_argument("--overwrite", action="store_true", help="同日の既存WIN5記録を置換")
+
+    p_wset = sub.add_parser("win5-settle", help="公式WIN5結果を取得し、的中・レース別突破率を採点")
+    p_wset.add_argument("--date", help="対象開催日 (YYYYMMDD または YYYY-MM-DD)")
+    p_wset.add_argument("--all-pending", action="store_true", help="未精算WIN5履歴をまとめて照合")
+    p_wset.add_argument("--input-json", help="単発WIN5予想JSONパスまたは文字列")
+    p_wset.add_argument("--stdin", action="store_true", help="標準入力から単発WIN5予想JSONを読み込む")
+    p_wset.add_argument("--history", default=str(_default_win5_history_path()), help="WIN5履歴JSONLパス")
+    p_wset.add_argument("--save", action="store_true", help="精算結果を履歴へ保存")
+    p_wset.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    p_wsum = sub.add_parser("win5-summary", help="WIN5通算回収率・5/5的中率・脚別突破率を集計")
+    p_wsum.add_argument("--history", default=str(_default_win5_history_path()), help="WIN5履歴JSONLパス")
+    p_wsum.add_argument("--format", choices=("json", "markdown"), default="json")
 
     args = parser.parse_args(argv)
     try:
@@ -541,13 +1011,67 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 
-        # summary
+        if args.command == "summary":
+            records = load_history(Path(args.history))
+            summary = summarize_history(records)
+            if args.format == "markdown":
+                print(format_summary_markdown(summary))
+            else:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "win5-record":
+            rec = _load_json_arg(args.input_json, args.stdin)
+            saved = record_win5_prediction(rec, Path(args.history), overwrite=args.overwrite)
+            print(json.dumps({"status": "recorded", "history_path": args.history, "record": saved}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "win5-settle":
+            hist_path = Path(args.history)
+            if args.input_json or args.stdin:
+                rec = _load_json_arg(args.input_json, args.stdin)
+                d_arg = args.date or rec.get("target_date")
+                if not d_arg:
+                    raise ValueError("--date または JSON内 target_date を指定してください。")
+                w5_res = fwb.fetch_win5_page(date=str(d_arg))
+                settled = evaluate_win5_record(rec, w5_res)
+                print(format_win5_settlement_markdown(settled) if args.format == "markdown" else json.dumps(settled, ensure_ascii=False, indent=2))
+                return 0
+
+            records = load_history(hist_path)
+            target_d = _normalize_win5_date(args.date) if args.date else ""
+            targets = [
+                r
+                for r in records
+                if (target_d and _normalize_win5_date(str(r.get("target_date", ""))) == target_d)
+                or (args.all_pending and not r.get("settlement"))
+            ]
+            if not targets:
+                raise ValueError("照合対象のWIN5予想レコードが履歴に見つかりません。")
+
+            settlements: list[dict[str, Any]] = []
+            for rec in targets:
+                w5_res = fwb.fetch_win5_page(date=str(rec.get("target_date", "")))
+                if not w5_res["settled"]:
+                    continue
+                settled = evaluate_win5_record(rec, w5_res)
+                rec["settlement"] = settled
+                settlements.append(settled)
+
+            if args.save and settlements:
+                save_history(hist_path, records)
+
+            if args.format == "markdown":
+                print("\n\n".join(format_win5_settlement_markdown(s) for s in settlements))
+            else:
+                out = settlements[0] if len(settlements) == 1 else {"settled_count": len(settlements), "settlements": settlements}
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+
+        # win5-summary
         records = load_history(Path(args.history))
-        summary = summarize_history(records)
-        if args.format == "markdown":
-            print(format_summary_markdown(summary))
-        else:
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        summary = summarize_win5_history(records)
+        print(format_win5_summary_markdown(summary) if args.format == "markdown" else json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, HTTPError, URLError, json.JSONDecodeError, OSError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

@@ -1,6 +1,6 @@
 ---
 name: keiba-betting-strategist
-description: Stage 3 統合予想・反証調停・買い目＆資金管理サブエージェント。全専門パネルの見解を統合し、最終印とプロ納得の根拠を決定、bet_calculator.py を実行して買い目・配分・合成オッズ・トリガミを検証して最終レポートを作成する。
+description: Stage 3 統合予想・反証調停・買い目＆資金管理サブエージェント。4専門パネルの定量スコア統合・推定確率EV算出・公式JRAオッズ照会・3連単1〜2候補必須組み込み・bet_calculator.py 検証・予想履歴保存を行い、最終レポートを作成する。
 subagent: true
 mainAgent: false
 tools: [read_file, run_command]
@@ -37,11 +37,25 @@ Stage 1.5（`keiba-fact-checker`）が監査・確定した**確定ファクト�
      - **`3連複` と `3連単` の同一3頭重複を明確に許容する**（例：`3連複 4-11-12` を押さえつつ、`3連単 11->12->4` で1着固定ボーナスを狙うダブル払い戻し設計は推奨戦略とする）。
    - **公式JRA組み合わせオッズの実測照会**：`race_id` が判明しておりオッズ発売中／確定済みであれば、候補券種を決めた段階で `fetch_race_bundle.py --race-id <race_id> --lookup-odds "券種:買い目"` を実行し、実際の公式オッズを転記すること（発売前等で未取得の場合のみ「想定オッズ（前売り・メディア基準）」と明記）。
    - **`run_command` で必ず `python -X utf8 .agents/plugins/keiba-predictor/skills/keiba-prediction/scripts/bet_calculator.py --stdin --format markdown --strict --require-trifecta` を実行し、資金配分（`kelly` / `dutch` / `manual` / `equal`）・`est_prob` に基づく EV・予算上限・100円単位・合成オッズ・トリガミ・3連単点数・3連複重複上乗せを数値検証すること。**
+     ```json
+     {
+       "budget": 10000,
+       "allocation_mode": "manual",
+       "tickets": [
+         {"type": "馬連", "selection": "11-12", "odds": 7.5, "stake": 4000, "est_prob": 0.18, "note": "本線"},
+         {"type": "3連複", "selection": "4-11-12", "odds": 48.2, "stake": 4000, "est_prob": 0.04, "note": "中穴押さえ"},
+         {"type": "3連単", "selection": "11->12->4", "odds": 122.4, "stake": 2000, "est_prob": 0.015, "note": "3連複重複ブースト"}
+       ]
+     }
+     ```
    - もし `budget_ok` が `false`（予算超過や3連単点数不足）や意図しないトリガミが出た場合は、買い目点数・券種・配分を見直して**再度 `bet_calculator.py` を実行**し、整合するプランに確定させること。
 
 7. **予想履歴の自動保存（PDCA記録）**
    - 確定した実レース（12桁 `race_id` が確定済み）で買い目を構築した場合は、必ず `evaluate_results.py record` を実行し、`history/predictions.jsonl` へ予想記録（`race_id`, 印 `marks`, 推定確率 `est_probs`, 買い目 `tickets`, 予算）を保存すること：
      `python -X utf8 .agents/plugins/keiba-predictor/skills/keiba-prediction/scripts/evaluate_results.py record --stdin`
+     ```json
+     {"race_id":"202607040211","race_name":"チャンピオンズC","race_date":"2026-12-06","venue":"中京","going":"重","marks":{"◎":12,"▲":11,"☆":4},"est_probs":{"11":0.35,"12":0.18,"4":0.06},"budget":10000,"tickets":[...]}
+     ```
 
 8. **厳守事項（ガードレール）**
    - 未確認事項を創作しない（`未確認／要当日確認` と記載）。

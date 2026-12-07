@@ -9,7 +9,7 @@
 
 | プラグイン | バージョン | 役割 | 起動例 |
 |---|---:|---|---|
-| **keiba-predictor** | v2.0.0 | **ガチ予想**（4段階パイプライン・EV/Kelly配分・3連単必須） | 「有馬記念を予算5,000円で予想して」 |
+| **keiba-predictor** | v2.2.0 | **ガチ予想＋WIN5フル精度**（4段階パイプライン・EV/Kelly・3連単必須・WIN5全5R×4専門20並列） | 「有馬記念を予算5,000円で予想して」 / 「今週のWIN5を予算1万円で予想して」 |
 | **hanuke-ojisan-predictor** | v1.0.0 | **お笑い専用「歯抜けおじさん予測」**＋A4新聞風PDF自動生成 | 「歯抜けおじさん予測で有馬記念を予想して」 |
 
 ---
@@ -23,7 +23,9 @@
 - **定量スコア × 期待値(EV)/Kelly × 3連単必須化**（`bet_calculator.py`）  
   4専門家の0〜100点定量スコアから推定勝率と EV を算出し、**3連単1〜2候補（3連複との重複許容）**を含めて `manual` / `equal` / `dutch` / `kelly` で100円単位・トリガミ検証を行います。
 - **予想履歴＆回収率自動集計**（`evaluate_results.py`）  
-  `history/predictions.jsonl` への予想記録と、レース確定後の公式払戻照合（通算ROI・券種別ROI・Brier Score）を自動化します。
+  `history/predictions.jsonl` / `history/win5_predictions.jsonl` への予想記録と、レース確定後の公式払戻照合（単一レース＆WIN5の通算ROI・脚別突破率・Brier Score）を自動化します。
+- **WIN5 高精度フル並列最適化**（`fetch_win5_bundle.py` / `win5_optimizer.py`）  
+  対象5レース＋キャリーオーバー＋混戦度を8並列Pythonで数秒取得＆レース別台帳へ分離し、Stage 2 では**全5R×4専門（計20体）を高速同時並列**（単一レースと同等精度）で実行して予算内最適フォーメーション（`balanced` / `max_hit` / `max_ev` / 複数重複除外）を構築します。
 
 ---
 
@@ -45,7 +47,7 @@ cd keiba_agent
 ## 使い方（チャット入力例）
 
 - **通常予想**: 「今週末の重賞を予算10,000円で予想して。天候・馬場状態も含めて買い目を出して」
-- **条件指定**: 「有馬記念を予算3,000円で予想して。トリガミしない買い目にして」
+- **WIN5予想**: 「今週のWIN5を予算10,000円で高精度予想して。1点突破レースと広めレースの配分も出して」
 - **お笑い予想**: 「歯抜けおじさん予測でチャンピオンズカップを予想して」
 
 ---
@@ -69,17 +71,20 @@ flowchart TD
 <summary>ディレクトリ構成 ＆ テストコマンド（クリックで展開）</summary>
 
 ```text
-.agents/plugins/keiba-predictor/          # ガチ予想プラグイン (v2.0.0)
+.agents/plugins/keiba-predictor/          # ガチ予想＋WIN5プラグイン (v2.1.0)
 ├── plugin.json / rules/AGENTS.md
-├── agents/ (7サブエージェント)
+├── agents/ (8サブエージェント: 単一レース7体 + keiba-win5-strategist)
 └── skills/keiba-prediction/
-    ├── SKILL.md / workflows/predict_race.py / references/report_template.md
+    ├── SKILL.md / workflows/ (predict_race.py, predict_win5.py)
+    ├── references/ (report_template.md, win5_report_template.md)
     └── scripts/
         ├── fetch_verified_source.py      # 気象庁JSON・一次ページ取得
-        ├── fetch_race_bundle.py          # 一括データ集計・公式オッズAPI
+        ├── fetch_race_bundle.py          # 単一R一括データ集計・公式オッズAPI
+        ├── fetch_win5_bundle.py          # WIN5 5レース一括取得・1着指標・混戦度
         ├── fact_ledger_validator.py      # 台帳機械検証・サニタイズ
         ├── bet_calculator.py             # EV / Kelly・Dutch配分・トリガミ判定
-        └── evaluate_results.py           # 予想履歴記録・結果照合・ROI集計
+        ├── win5_optimizer.py             # WIN5組合せ最適化・重複排除・EV試算
+        └── evaluate_results.py           # 単一R＆WIN5履歴記録・結果照合・ROI集計
 
 .agents/plugins/hanuke-ojisan-predictor/  # お笑い専用プラグイン (v1.0.0・完全分離)
 ├── plugin.json / rules/AGENTS.md

@@ -63,3 +63,32 @@ description: >-
 4. **天候コンティンジェンシー**: 当日の雨量・馬場悪化時の切り替えプランが明記されているか。
 5. **予想履歴保存**: 実在の確定 `race_id` の場合、`history/predictions.jsonl` へ記録されているか。
 6. **免責事項**: 断定的な的中保証表現がなく、末尾に免責事項が付与されているか。
+
+---
+
+## WIN5 予想モード（単一レース完全同等 4専門×5R＝20体同時並列＆高速化）
+
+ユーザーが **WIN5** の予想・買い目構築を依頼した場合は、単一レース用手順ではなく以下の WIN5 専用パイプラインを実行する。
+
+1. **推奨：`run_workflow` で `predict_win5.py` を実行**
+   - `ScriptPath`: `<workspace_root>/.agents/plugins/keiba-predictor/skills/keiba-prediction/workflows/predict_win5.py`
+   - `Args`:
+     ```json
+     {
+       "win5_query": "...",
+       "target_date": "2026-12-13",
+       "budget": 10000,
+       "win5_style": "balanced (的中率と期待値のバランス)",
+       "depth": "full",
+       "worker_model": "flash",
+       "extra_notes": "..."
+     }
+     ```
+   - **高速化アーキテクチャ**：Stage 1a で `fetch_win5_bundle.py --workers 8 --split-dir` をPython直接実行（約5秒で5R分離台帳生成）→ Stage 1b/1.5 を5レース並列処理 → Stage 2 で **4専門×5レース＝20体同時並列（`tools: [read_file]` ロック・担当1R台帳のみ参照）** を `worker_model="flash"` で高速完走し、Stage 3（`keiba-win5-strategist`）はフル推論モデル（`"inherit"`）で精密統括する（直前即断時は `depth="fast"` で5体並列も可）。
+2. **フォールバック（直接オーケストレーション）**
+   - **Stage 1a**: `run_command` で `fetch_win5_bundle.py --date <YYYYMMDD> --include-earlier-races --workers 8 --split-dir <dir>` を直接実行し、5レース分の分離台帳 `leg_1.md`〜`leg_5.md` を作成。
+   - **Stage 1b/1.5**: 5レースを並列で定性補足＋独立ファクトチェック（`fact_ledger_validator.py --sanitize`）。
+   - **Stage 2（単一レース完全同等・4専門×5R並列／台帳ロック）**: 5レースそれぞれに対して4専門パネル（`keiba-pace-analyst`, `keiba-weather-track-pedigree`, `keiba-form-jockey-training`, `keiba-odds-value-critic`、各1R台帳のみ参照）を並列起動（急ぎ時は `depth="fast"` 5並列）。
+   - **Stage 3**: `keiba-win5-strategist` を起動し、`references/win5_report_template.md` 準拠の7章レポートと、`win5_optimizer.py --stdin --format markdown --strict` による最適化済み買い目、`evaluate_results.py win5-record` による `history/win5_predictions.jsonl` 保存を実行する。
+3. **WIN5 結果照合・振り返り**
+   - 終了後に結果照合・通算成績を尋ねられた場合は、`evaluate_results.py win5-settle` / `win5-summary` を実行する。

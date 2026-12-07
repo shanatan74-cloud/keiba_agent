@@ -6,7 +6,8 @@
 ## 1. オーケストレーション原則（単独回答の禁止）
 
 - ユーザーからレース予想・展開分析・買い目相談を受けた場合、メインエージェントが記憶だけで単独回答してはならない。
-- 必ず `keiba-prediction` スキル（`.agents/plugins/keiba-predictor/skills/keiba-prediction/SKILL.md`）を読み、その手順に従って**Stage 1（情報収集）→ Stage 1.5（独立ファクトチェック・一次ソース照合・機械検証）→ Stage 2（4専門サブエージェント並列分析〔確定台帳ロック〕）→ Stage 3（統合予想・反証批評・買い目計算）**のパイプラインを実行すること。
+- 通常の単一レース予想時は、`keiba-prediction` スキル（`.agents/plugins/keiba-predictor/skills/keiba-prediction/SKILL.md`）の手順に従って**Stage 1（情報収集）→ Stage 1.5（独立ファクトチェック・一次ソース照合・機械検証）→ Stage 2（4専門サブエージェント並列分析〔確定台帳ロック〕）→ Stage 3（統合予想・反証批評・買い目計算）**を実行すること。
+- **WIN5 予想の依頼を受けた場合**は、同スキル内の **WIN5 専用モード**（`predict_win5.py` / `fetch_win5_bundle.py` / 5レース並列Stage 2 / `keiba-win5-strategist` / `win5_optimizer.py` / `evaluate_results.py win5-record`）を実行すること。
 
 ## 2. 厳守すべき安全・品質ガードレール
 
@@ -23,7 +24,6 @@
    - 「絶対当たる」「100%的中」「確実に儲かる」「鉄板で勝てる」等の断定・保証表現を一切使用しないこと。
    - 最終レポートの末尾には必ず、参考情報であり的中を保証するものではない旨と、自己責任での資金管理を促す免責事項を出力すること。
 
-4. **資金管理・期待値(EV)・3連単候補・結果PDCAの強制**
-   - 買い目・投資額を提案する際は、必ず `bet_calculator.py`（`--require-trifecta` 併用）を実行して決定論的に検証すること（予算未指定時のデフォルト予算は `10,000円`）。
-   - 通常の予想出力時は、必ず **`3連単` を1〜2候補**含めること（`3連複` と同じ3頭構成の重複を許容する）。
-   - 合計投資額が予算を超過しないこと、100円単位であること、合成オッズ・期待値（EV）・トリガミ警告の有無を明示し、実確定レースは `evaluate_results.py record` で `history/predictions.jsonl` へ記録すること。
+4. **資金管理・期待値(EV)・3連単候補・WIN5最適化・結果PDCAの強制**
+   - 単一レースの買い目提案時は、必ず `bet_calculator.py --require-trifecta` を実行して検証し、**`3連単` を1〜2候補**含めること（`3連複` と同じ3頭構成の重複を許容。予算未指定時は `10,000円`）。実確定レースは `evaluate_results.py record` で `history/predictions.jsonl` へ記録すること。
+   - **WIN5 提案時は、`3連単` ルールは適用せず**、必ず `win5_optimizer.py --strict` で組合せ点数（100円単位・予算以内・重複除外）・的中率・期待値(EV)・トリガミ有無を検証し、確定開催日は `evaluate_results.py win5-record` で `history/win5_predictions.jsonl` へ記録すること。

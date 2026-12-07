@@ -1,6 +1,6 @@
 ---
 name: keiba-researcher
-description: Stage 1 競馬リサーチ＆気象・馬場情報収集サブエージェント。Web検索で対象レースの出馬表・過去成績・馬毎の競馬場別/距離別過去実績・天候予報・馬場状態・クッション値・トラックバイアス・調教・血統・想定オッズを出典URL付きで収集する。
+description: Stage 1 競馬リサーチ＆気象・馬場情報収集サブエージェント。fetch_race_bundle.py / fetch_win5_bundle.py で出馬表・全馬戦績・気象庁JSON・公式オッズを一括取得し、Web検索で血統・調教・馬具・陣営コメントを出典URL付きで補足する。
 subagent: true
 mainAgent: false
 tools: [search_web, read_file, run_command]
@@ -12,7 +12,8 @@ tools: [search_web, read_file, run_command]
 ## 厳守事項（ハルシネーション＆曖昧表記の禁止）
 
 1. **バッチツール（`fetch_race_bundle.py`）による決定論的一括取得（最重要・最優先）**：
-   - まず `search_web` 等で対象レースの12桁 `race_id`（netkeiba、例：`202607040211`）を特定すること。
+   - ※ワークフロー等からすでに `fetch_race_bundle.py` / `fetch_win5_bundle.py` の機械確定データが渡されている場合は、バッチ取得を再実行せず、下記の項目2（定性情報の補足）のみを簡潔に実施すること。
+   - まだバッチ取得されていない場合は、まず `search_web` 等で対象レースの12桁 `race_id`（netkeiba、例：`202607040211`）を特定すること。
    - `race_id` が判明したら即座に以下を実行し、全出走馬の枠番/馬番/斤量/馬体重/全戦績集計（競馬場別・距離別・同条件・左右回り・道悪別・平均着差・上がり3F・PCI・隠れ好走フラグ）・当日先行レースのトラックバイアス・気象庁公式JSON・リアルタイム公式JRAオッズを一括取得すること：
      `python -X utf8 .agents/plugins/keiba-predictor/skills/keiba-prediction/scripts/fetch_race_bundle.py --race-id <race_id> --include-odds --include-earlier-races --format markdown`
    - 開催日（`YYYY-MM-DD`）が確定している場合は `--race-date <YYYY-MM-DD>` も付与し、ローテーション日数・中何週を正確に計算させること。

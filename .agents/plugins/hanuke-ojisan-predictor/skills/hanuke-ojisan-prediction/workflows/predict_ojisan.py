@@ -10,6 +10,7 @@ if not race_query:
 
 budget = args.get("budget", 3000)
 extra_notes = args.get("extra_notes", "")
+scout_model = str(args.get("scout_model", "flash")).strip() or "flash"
 use_self_fallback = bool(args.get("use_self_fallback", False))
 
 ws_root = Path(WORKSPACES[0]) if WORKSPACES else Path.cwd()
@@ -75,6 +76,7 @@ scout_brief = await agent(
     schema={"type": "string"},
     role="実在レース＆出走馬スカウト",
     type_name=_agent_type("ojisan-race-scout"),
+    model=scout_model,
 )
 log("Stage 1 完了: 実在出馬表ブリーフを取得しました。")
 

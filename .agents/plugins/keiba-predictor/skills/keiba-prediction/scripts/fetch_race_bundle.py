@@ -995,7 +995,7 @@ def fetch_race_bundle(
 
     # Fetch each horse's career table politely in parallel
     def _fetch_horse_career(entry: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | None, str | None]:
-        time.sleep(0.1)
+        time.sleep(0.03)
         try:
             _, h_ct, h_raw = fvs._http_get_bytes(entry["career_url"])
             h_enc = fvs._detect_encoding(h_raw, h_ct)
@@ -1006,7 +1006,7 @@ def fetch_race_bundle(
 
     career_by_id: dict[str, list[dict[str, Any]]] = {}
     career_errors: dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futures = [pool.submit(_fetch_horse_career, e) for e in shutuba["entries"]]
         for fut in as_completed(futures):
             hid, runs, err = fut.result()

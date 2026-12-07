@@ -1,14 +1,18 @@
 """Dynamic Antigravity workflow for 4-stage anti-hallucination horse race prediction."""
 
 from pathlib import Path
+import subprocess
+import sys
 
 race_query = args.get("race_query", "").strip()
 if not race_query:
     raise ValueError("args['race_query'] is required.")
 
+race_id = str(args.get("race_id", "") or "").strip()
 budget = args.get("budget", 10000)
 bet_preferences = args.get("bet_preferences", "おまかせ（期待値重視）")
 extra_notes = args.get("extra_notes", "")
+worker_model = str(args.get("worker_model", "flash")).strip() or "flash"
 use_self_fallback = bool(args.get("use_self_fallback", False))
 
 ws_root = Path(WORKSPACES[0]) if WORKSPACES else Path.cwd()
@@ -47,10 +51,39 @@ def _agent_instructions(filename: str) -> str:
 
 
 phase("Stage 1: レース・天候・馬場リサーチ")
-log(f"対象: {race_query} / 予算: {budget}円 / 希望券種: {bet_preferences}")
+log(f"対象: {race_query} / race_id: {race_id or '自動探索'} / 予算: {budget}円 / 希望券種: {bet_preferences} / 並列モデル: {worker_model}")
+
+direct_bundle_md = ""
+if race_id:
+    b_proc = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(bundle_script),
+            "--race-id",
+            race_id,
+            "--include-odds",
+            "--include-earlier-races",
+            "--format",
+            "markdown",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if b_proc.returncode == 0 and b_proc.stdout.strip():
+        direct_bundle_md = b_proc.stdout.strip()
+        log("Stage 1a 完了: fetch_race_bundle.py で全定量データをPython直接取得しました。")
 
 research_extra = _agent_instructions("keiba-researcher.md")
 research_role_block = f"\n## 役割定義\n{research_extra}\n" if research_extra else ""
+bundle_context_block = (
+    f"\n## Python直接取得済みデータ（再取得不要・定性補足のみ実施）\n{direct_bundle_md}\n"
+    if direct_bundle_md
+    else ""
+)
 research_prompt = f"""対象レースのリサーチと気象・馬場コンディション収集を実施してください。
 
 ## ユーザー指定条件
@@ -60,18 +93,19 @@ research_prompt = f"""対象レースのリサーチと気象・馬場コンデ�
 - 補足条件: {extra_notes or "なし"}
 
 ## 指示
-1. まず `search_web` 等で対象レースの netkeiba 12桁 `race_id` を特定し、最優先で決定論的バッチ取得ツールを実行して出馬表・全馬過去戦績集計（競馬場/距離/同条件/左右回り/道悪/着差/上り3F/PCI/隠れ好走）・当日先行レースバイアス・気象庁JSON・リアルタイム公式オッズを一括取得してください：
-   `python -X utf8 "{bundle_script}" --race-id <race_id> --include-odds --include-earlier-races --format markdown`
-2. `search_web` と `{fetch_script}` は定性情報（血統・父/母父、追い切りタイム/評価、馬具変更、陣営コメント、JRA公式クッション値/含水率、コース替わり）の補足収集に集中させてください（地方等でバッチ未対応時は `{fetch_script}` ＋ `search_web` で収集）。
-3. 「〜程度」「〜付近」「おそらく」「約〜」などの曖昧な丸め表現は禁止です。確認できない項目は推測せず必ず「未確認」とし、すべての事実に出典URLと短い根拠抜粋を添えて `raw_race_brief` を返してください。
-{research_role_block}"""
+1. {'すでに下記に `fetch_race_bundle.py` の機械確定データが取得済みのため再実行せず、' if direct_bundle_md else 'まず `search_web` 等で対象レースの netkeiba 12桁 `race_id` を特定し、最優先で決定論的バッチ取得ツール（`python -X utf8 "' + str(bundle_script) + '" --race-id <race_id> --include-odds --include-earlier-races --format markdown`）を実行して全定量データを取得した上で、'}`search_web` と `{fetch_script}` で定性情報（血統・父/母父、追い切りタイム/評価、馬具変更、陣営コメント、JRA公式クッション値/含水率、コース替わり）を補足収集してください（地方等でバッチ未対応時は `{fetch_script}` ＋ `search_web` で収集）。
+2. 「〜程度」「〜付近」「おそらく」「約〜」などの曖昧な丸め表現は禁止です。確認できない項目は推測せず必ず「未確認」とし、すべての事実に出典URLと短い根拠抜粋を添えて `raw_race_brief` を返してください。
+{research_role_block}{bundle_context_block}"""
 
 raw_race_brief = await agent(
     prompt=research_prompt,
     schema={"type": "string"},
     role="リサーチ＆気象・馬場収集",
     type_name=_agent_type("keiba-researcher"),
+    model=worker_model,
 )
+if direct_bundle_md:
+    raw_race_brief = f"{direct_bundle_md}\n\n---\n\n### Stage 1b 定性補足ブリーフ\n{raw_race_brief}"
 log("Stage 1 完了: raw_race_brief を取得しました。")
 
 phase("Stage 1.5: 独立ファクトチェック＆ダブルチェック監査")
@@ -103,6 +137,7 @@ verified_package = await agent(
     schema={"type": "string"},
     role="独立ファクトチェック・ダブルチェック監査",
     type_name=_agent_type("keiba-fact-checker"),
+    model=worker_model,
 )
 log("Stage 1.5 完了: 確定ファクト台帳と監査ログを生成しました。")
 
@@ -151,7 +186,7 @@ def _build_specialist_prompt(agent_file: str, title: str, job_desc: str) -> str:
 - ミッション：{job_desc}
 - 台帳に記載されていない着度数・血統・時計・馬体重・オッズ・過去走を記憶や推測で補完しないこと。
 - 台帳で「未確認」とされた項目は、分析でもそのまま「未確認」として扱うこと。
-- **必須出力**：分析末尾に必ず担当観点の「定量スコア表（主要評価馬 0〜100点＋1行根拠）」をMarkdown表で出力すること。
+- **高密度出力**：確定台帳の全頭一覧表を丸写しせず、要点を簡潔に整理した上で末尾に必ず担当観点の「定量スコア表（主要評価馬 0〜100点＋1行根拠）」をMarkdown表で出力すること。
 {role_block}
 ## Stage 1.5 確定ファクト台帳 ＆ 監査ログ
 {verified_package}
@@ -165,6 +200,7 @@ analyst_reports = await parallel(
         schema={"type": "string"},
         role=spec[2],
         type_name=_agent_type(spec[0]),
+        model=worker_model,
     ),
 )
 log("Stage 2 完了: 4専門アナリストの分析が出揃いました。")
