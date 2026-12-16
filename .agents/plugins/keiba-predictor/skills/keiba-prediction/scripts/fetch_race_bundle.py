@@ -53,6 +53,57 @@ LEFT_TURN_VENUES = frozenset({"東京", "中京", "新潟", "浦和", "船橋", 
 RIGHT_TURN_VENUES = frozenset(
     {"札幌", "函館", "福島", "中山", "京都", "阪神", "小倉", "大井", "園田", "門別", "名古屋", "笠松", "金沢", "高知", "佐賀", "姫路", "水沢"}
 )
+STEEP_SLOPE_VENUES = frozenset({"中山", "阪神", "中京", "東京"})
+FLAT_VENUES = frozenset({"京都", "新潟", "小倉", "福島", "札幌", "函館"})
+_JOCKEY_MARK_RE = re.compile(r"[▲△☆★◇\s　]+")
+
+
+def _classify_transport(trainer: str, venue: str) -> str:
+    """Classify travel/transport burden from trainer stable affiliation and racecourse."""
+    t = str(trainer or "")
+    v = str(venue or "")
+    if "海外" in t:
+        return "海外遠征"
+    if "地方" in t:
+        return "地方遠征"
+    if "美浦" in t:
+        if v in ("東京", "中山"):
+            return "地元(関東)"
+        if v in ("新潟", "福島"):
+            return "中距離輸送"
+        if v in ("中京", "京都", "阪神", "小倉"):
+            return "長距離遠征(関西・西日本)"
+        if v in ("札幌", "函館"):
+            return "北海道滞在/遠征"
+    if "栗東" in t:
+        if v in ("京都", "阪神", "中京"):
+            return "地元(関西)"
+        if v == "小倉":
+            return "中距離輸送"
+        if v in ("東京", "中山", "新潟", "福島"):
+            return "長距離遠征(関東・東日本)"
+        if v in ("札幌", "函館"):
+            return "北海道滞在/遠征"
+    return "未確認"
+
+
+def _normalize_jockey_name(name: str) -> str:
+    """Strip apprentice weight marks and whitespace for jockey matching."""
+    cleaned = _JOCKEY_MARK_RE.sub("", str(name or "").strip())
+    return "" if cleaned in ("", "未確認", "-") else cleaned
+
+
+def _jockeys_match(a: str, b: str) -> bool | None:
+    """Return True if two jockey names refer to the same rider, None if either is missing."""
+    na = _normalize_jockey_name(a)
+    nb = _normalize_jockey_name(b)
+    if not na or not nb:
+        return None
+    if na == nb:
+        return True
+    if len(na) >= 2 and len(nb) >= 2 and (na.startswith(nb) or nb.startswith(na)):
+        return True
+    return False
 
 ODDS_TYPE_MAP: dict[str, int] = {
     "単勝": 1,
@@ -493,11 +544,19 @@ def parse_horse_career_html(html: str) -> list[dict[str, Any]]:
         last3f = _safe_float(get_cell("last3f"))
 
         passing = get_cell("passing").strip()
+        c1_pos = None
         c4_pos = None
         if passing:
             parts = [p for p in passing.split("-") if p.strip().isdigit()]
             if parts:
+                c1_pos = int(parts[0])
                 c4_pos = int(parts[-1])
+
+        body_weight_raw = get_cell("body_weight").strip()
+        body_weight_kg = None
+        m_bw = re.search(r"(\d{3})", body_weight_raw)
+        if m_bw:
+            body_weight_kg = int(m_bw.group(1))
 
         pace_str = get_cell("pace").strip()
         front3f = None
@@ -534,6 +593,7 @@ def parse_horse_career_html(html: str) -> list[dict[str, Any]]:
                 "time": get_cell("time").strip(),
                 "margin": margin,
                 "passing": passing,
+                "c1_pos": c1_pos,
                 "c4_pos": c4_pos,
                 "pace": pace_str,
                 "front3f": front3f,
@@ -541,7 +601,8 @@ def parse_horse_career_html(html: str) -> list[dict[str, Any]]:
                 "pci": pci,
                 "pace_diff": pace_diff,
                 "last3f": last3f,
-                "body_weight": get_cell("body_weight").strip(),
+                "body_weight": body_weight_raw,
+                "body_weight_kg": body_weight_kg,
             }
         )
     return runs
@@ -579,6 +640,8 @@ def aggregate_horse_stats(
     target_turn: str,
     race_date: str | None = None,
     current_impost: float | None = None,
+    current_jockey: str | None = None,
+    current_body_weight: int | None = None,
 ) -> dict[str, Any]:
     """Deterministically compute venue/distance/going/turn records and quantitative metrics."""
     finished_runs = [r for r in runs if r.get("rank") is not None]
@@ -606,6 +669,22 @@ def aggregate_horse_stats(
         else []
     )
 
+    if target_venue in STEEP_SLOPE_VENUES:
+        target_slope_type = "急坂"
+        slope_runs = [r for r in surf_runs if r["venue"] in STEEP_SLOPE_VENUES]
+    elif target_venue in FLAT_VENUES:
+        target_slope_type = "平坦"
+        slope_runs = [r for r in surf_runs if r["venue"] in FLAT_VENUES]
+    else:
+        target_slope_type = "未確認"
+        slope_runs = []
+
+    slope_record = (
+        _fmt_record(_count_record(slope_runs), f"初{target_slope_type}")
+        if target_slope_type in ("急坂", "平坦")
+        else "未確認"
+    )
+
     going_records = {
         g: _fmt_record(_count_record([r for r in surf_runs if r["going"] == g]))
         for g in ("良", "稍重", "重", "不良")
@@ -614,20 +693,49 @@ def aggregate_horse_stats(
         _count_record([r for r in surf_runs if r["going"] in ("稍重", "重", "不良")])
     )
 
+    # Fresh / layoff (>=90 days since previous start) record
+    fresh_runs: list[dict[str, Any]] = []
+    for i in range(len(finished_runs) - 1):
+        newer = finished_runs[i]
+        older = finished_runs[i + 1]
+        try:
+            d_new = datetime.strptime(newer["date"], "%Y/%m/%d")
+            d_old = datetime.strptime(older["date"], "%Y/%m/%d")
+            if (d_new - d_old).days >= 90:
+                fresh_runs.append(newer)
+        except (ValueError, KeyError):
+            continue
+    fresh_record = _fmt_record(_count_record(fresh_runs), "鉄砲歴なし")
+
     last5 = finished_runs[:5]
     margins = [r["margin"] for r in last5 if r.get("margin") is not None]
     last3fs = [r["last3f"] for r in last5 if r.get("last3f") is not None]
+    c1_ratios = [
+        r["c1_pos"] / r["field_size"]
+        for r in last5
+        if r.get("c1_pos") is not None and r.get("field_size") and r["field_size"] > 0
+    ]
     c4_ratios = [
         r["c4_pos"] / r["field_size"]
         for r in last5
         if r.get("c4_pos") is not None and r.get("field_size") and r["field_size"] > 0
+    ]
+    front_lead_count_last5 = sum(
+        1 for r in last5 if r.get("c1_pos") is not None and r["c1_pos"] <= 2
+    )
+    pos_gains = [
+        r["c1_pos"] - r["c4_pos"]
+        for r in last5
+        if r.get("c1_pos") is not None and r.get("c4_pos") is not None
     ]
     pcis = [r["pci"] for r in last5 if r.get("pci") is not None]
     pace_diffs = [r["pace_diff"] for r in last5 if r.get("pace_diff") is not None]
 
     avg_margin_last5 = round(sum(margins) / len(margins), 2) if margins else None
     avg_last3f_last5 = round(sum(last3fs) / len(last3fs), 2) if last3fs else None
+    avg_c1_ratio = round(sum(c1_ratios) / len(c1_ratios), 3) if c1_ratios else None
     avg_c4_ratio = round(sum(c4_ratios) / len(c4_ratios), 3) if c4_ratios else None
+    avg_position_gain_last5 = round(sum(pos_gains) / len(pos_gains), 2) if pos_gains else None
     avg_pci = round(sum(pcis) / len(pcis), 2) if pcis else None
     avg_pace_diff = round(sum(pace_diffs) / len(pace_diffs), 2) if pace_diffs else None
 
@@ -645,10 +753,34 @@ def aggregate_horse_stats(
     impost_diff = None
     days_since_last = None
     rotation_label = "未確認"
+    distance_change: int | None = None
+    distance_change_label = "未確認"
+    surface_change = "未確認"
+    prev_jockey = "未確認"
+    jockey_changed: bool | None = None
     if finished_runs:
         prev = finished_runs[0]
         if current_impost is not None and prev.get("impost") is not None:
             impost_diff = round(current_impost - prev["impost"], 1)
+        if target_distance is not None and prev.get("distance") is not None:
+            distance_change = target_distance - int(prev["distance"])
+            if distance_change > 0:
+                distance_change_label = f"延長+{distance_change}m"
+            elif distance_change < 0:
+                distance_change_label = f"短縮{distance_change}m"
+            else:
+                distance_change_label = "同距離"
+        prev_surf = prev.get("surface")
+        if (
+            target_surface in ("芝", "ダート", "障害")
+            and prev_surf in ("芝", "ダート", "障害")
+        ):
+            surface_change = "継続" if prev_surf == target_surface else f"{prev_surf}→{target_surface}"
+        prev_jockey = prev.get("jockey") or "未確認"
+        if current_jockey:
+            matched = _jockeys_match(current_jockey, prev_jockey)
+            if matched is not None:
+                jockey_changed = not matched
         if race_date:
             try:
                 d_curr = datetime.strptime(race_date.replace("-", "/"), "%Y/%m/%d")
@@ -661,6 +793,40 @@ def aggregate_horse_stats(
                     rotation_label = f"中{weeks}週 ({days_since_last}日)"
             except ValueError:
                 pass
+
+    if current_jockey and _normalize_jockey_name(current_jockey):
+        j_runs = [r for r in finished_runs if _jockeys_match(current_jockey, r.get("jockey", "")) is True]
+        jockey_combo_record = _fmt_record(_count_record(j_runs), "初騎乗")
+    else:
+        jockey_combo_record = "未確認"
+
+    good_weights = [
+        r["body_weight_kg"]
+        for r in finished_runs
+        if r.get("rank") is not None and r["rank"] <= 3 and r.get("body_weight_kg") is not None
+    ]
+    if good_weights:
+        good_weight_min = min(good_weights)
+        good_weight_max = max(good_weights)
+        good_weight_range = (
+            f"{good_weight_min}kg"
+            if good_weight_min == good_weight_max
+            else f"{good_weight_min}〜{good_weight_max}kg"
+        )
+        if current_body_weight is not None:
+            if current_body_weight > good_weight_max:
+                weight_vs_good_range = f"レンジ上限+{current_body_weight - good_weight_max}kg"
+            elif current_body_weight < good_weight_min:
+                weight_vs_good_range = f"レンジ下限-{good_weight_min - current_body_weight}kg"
+            else:
+                weight_vs_good_range = "適正レンジ内"
+        else:
+            weight_vs_good_range = "未確認"
+    else:
+        good_weight_min = None
+        good_weight_max = None
+        good_weight_range = "未確認"
+        weight_vs_good_range = "未確認"
 
     hidden_form_flags: list[str] = []
     for r in finished_runs[:3]:
@@ -686,11 +852,15 @@ def aggregate_horse_stats(
             "distance": r["distance_raw"],
             "going": r["going"],
             "rank": r["rank_raw"],
+            "field_size": r.get("field_size"),
             "margin": r["margin"],
             "passing": r["passing"],
             "last3f": r["last3f"],
             "pace": r["pace"],
             "pci": r["pci"],
+            "jockey": r.get("jockey", ""),
+            "impost": r.get("impost"),
+            "body_weight": r.get("body_weight", ""),
         }
         for r in runs[:3]
     ]
@@ -705,14 +875,30 @@ def aggregate_horse_stats(
         "turn_record": _fmt_record(
             _count_record(turn_runs), f"初{target_turn}回り" if target_turn in ("左", "右") else None
         ),
+        "target_slope_type": target_slope_type,
+        "slope_record": slope_record,
+        "fresh_record": fresh_record,
         "going_records": going_records,
         "running_style": running_style,
+        "avg_corner1_ratio_last5": avg_c1_ratio,
         "avg_corner4_ratio_last5": avg_c4_ratio,
+        "front_lead_count_last5": front_lead_count_last5,
+        "avg_position_gain_last5": avg_position_gain_last5,
         "avg_margin_last5": avg_margin_last5,
         "avg_last3f_last5": avg_last3f_last5,
         "avg_pci_last5": avg_pci,
         "avg_pace_diff_last5": avg_pace_diff,
         "impost_diff": impost_diff,
+        "distance_change": distance_change,
+        "distance_change_label": distance_change_label,
+        "surface_change": surface_change,
+        "prev_jockey": prev_jockey,
+        "jockey_changed": jockey_changed,
+        "jockey_combo_record": jockey_combo_record,
+        "good_weight_min": good_weight_min,
+        "good_weight_max": good_weight_max,
+        "good_weight_range": good_weight_range,
+        "weight_vs_good_range": weight_vs_good_range,
         "days_since_last_race": days_since_last,
         "rotation_label": rotation_label,
         "hidden_form_flags": hidden_form_flags,
@@ -804,8 +990,11 @@ def compute_same_day_bias(
     ]
 
     winners_c4: list[int] = []
+    winner_c4_1st_count = 0
+    winner_last3fs: list[float] = []
     top3_inner_posts = 0
     top3_outer_posts = 0
+    top3_closer_count = 0
     top2_front_runners = 0
     top2_count = 0
 
@@ -816,8 +1005,15 @@ def compute_same_day_bias(
                     top3_inner_posts += 1
                 else:
                     top3_outer_posts += 1
-            if f["rank"] == 1 and f["c4_pos"] is not None:
-                winners_c4.append(f["c4_pos"])
+            if f["c4_pos"] is not None and f["c4_pos"] >= 7:
+                top3_closer_count += 1
+            if f["rank"] == 1:
+                if f["c4_pos"] is not None:
+                    winners_c4.append(f["c4_pos"])
+                    if f["c4_pos"] == 1:
+                        winner_c4_1st_count += 1
+                if f.get("last3f") is not None:
+                    winner_last3fs.append(f["last3f"])
             if f["rank"] <= 2 and f["c4_pos"] is not None:
                 top2_count += 1
                 if f["c4_pos"] <= 4:
@@ -828,8 +1024,11 @@ def compute_same_day_bias(
         "sample_races": len(same_surface),
         "going_progression": going_progression,
         "avg_winner_c4_pos": round(sum(winners_c4) / len(winners_c4), 2) if winners_c4 else None,
+        "winner_c4_1st_count": winner_c4_1st_count,
+        "avg_winner_last3f": round(sum(winner_last3fs) / len(winner_last3fs), 2) if winner_last3fs else None,
         "top3_inner_post_count": top3_inner_posts,
         "top3_outer_post_count": top3_outer_posts,
+        "top3_closer_count": top3_closer_count,
         "top2_c4_within4_rate": round(top2_front_runners / top2_count, 3) if top2_count else None,
         "races": [
             {
@@ -1028,11 +1227,13 @@ def fetch_race_bundle(
                 target_turn=target_turn,
                 race_date=race_date,
                 current_impost=e["impost"],
+                current_jockey=e["jockey"],
+                current_body_weight=e["body_weight"],
             )
             if hid in career_by_id
             else {"error": career_errors.get(hid, "取得失敗")}
         )
-        horses.append({**e, "stats": stats})
+        horses.append({**e, "transport": _classify_transport(e["trainer"], venue), "stats": stats})
 
     odds_summary: dict[str, Any] | None = None
     if include_odds:
@@ -1120,9 +1321,11 @@ def format_bundle_markdown(bundle: dict[str, Any]) -> str:
             f"- **3着以内枠順分布**: 内枠(1〜4枠) `{bias['top3_inner_post_count']}頭` vs 外枠(5〜8枠) `{bias['top3_outer_post_count']}頭`"
         )
         if bias["avg_winner_c4_pos"] is not None:
-            lines.append(f"- **勝ち馬平均4角通過順**: `{bias['avg_winner_c4_pos']}`番手")
+            lines.append(f"- **勝ち馬平均4角通過順**: `{bias['avg_winner_c4_pos']}`番手（4角先頭逃げ切り `{bias.get('winner_c4_1st_count', 0)}` 勝）")
         if bias["top2_c4_within4_rate"] is not None:
-            lines.append(f"- **連対馬の4角4番手以内率**: `{bias['top2_c4_within4_rate'] * 100:.1f}%`")
+            lines.append(f"- **連対馬の4角4番手以内率**: `{bias['top2_c4_within4_rate'] * 100:.1f}%` / **4角7番手以下からの3着内**: `{bias.get('top3_closer_count', 0)}頭`")
+        if bias.get("avg_winner_last3f") is not None:
+            lines.append(f"- **勝ち馬平均上り3F**: `{bias['avg_winner_last3f']:.2f}秒`")
         lines.append("")
 
     odds_sum = bundle.get("odds_summary")
@@ -1182,6 +1385,53 @@ def format_bundle_markdown(bundle: dict[str, Any]) -> str:
         lines.append("### 近走「隠れ好走」自動検知フラグ")
         for hno, name, flags in hidden_notes:
             lines.append(f"- **{hno} {name}**: " + " / ".join(flags))
+
+    lines.append("")
+    lines.append("### 条件変化・展開先行力・騎手コンビ・ローテ・馬体重詳細")
+    lines.append(
+        "| 馬番 | 馬名 | 輸送 | ローテ | 距離・馬場替 | 斤量差 | 騎手(乗替/コンビ) | 初角率(逃回/ﾏｸﾘ) | 坂別 | 鉄砲 | 好走体重レンジ(比較) |"
+    )
+    lines.append("|---:|---|---|---|---|---:|---|---|---|---|---|")
+    for h in bundle["horses"]:
+        st = h.get("stats") or {}
+        if "error" in st:
+            lines.append(
+                f"| {h['horse_no'] or '-'} | {h['name']} | {h.get('transport', '未確認')} | 未確認 | 未確認 | - | {h['jockey']} | 未確認 | 未確認 | 未確認 | 未確認 |"
+            )
+            continue
+        dist_surf = st.get("distance_change_label", "未確認")
+        if st.get("surface_change") not in (None, "継続", "未確認"):
+            dist_surf += f" ({st['surface_change']})"
+        imp_d = f"{st['impost_diff']:+.1f}" if st.get("impost_diff") is not None else "-"
+        j_chg = "乗替" if st.get("jockey_changed") is True else ("継続" if st.get("jockey_changed") is False else "-")
+        j_str = f"{h['jockey']}({j_chg} {st.get('jockey_combo_record', '未確認')})"
+        c1_str = f"{st['avg_corner1_ratio_last5']:.2f}" if st.get("avg_corner1_ratio_last5") is not None else "-"
+        gain_str = f"{st['avg_position_gain_last5']:+.1f}" if st.get("avg_position_gain_last5") is not None else "-"
+        pace_pos = f"{c1_str} ({st.get('front_lead_count_last5', 0)}/{gain_str})"
+        wt_str = st.get("good_weight_range", "未確認")
+        if st.get("weight_vs_good_range") not in (None, "未確認"):
+            wt_str += f" ({st['weight_vs_good_range']})"
+        lines.append(
+            f"| {h['horse_no'] or '-'} | {h['name']} | {h.get('transport', '未確認')} | {st.get('rotation_label', '未確認')} | {dist_surf} | {imp_d} | {j_str} | {pace_pos} | {st.get('slope_record', '未確認')} | {st.get('fresh_record', '未確認')} | {wt_str} |"
+        )
+
+    lines.append("")
+    lines.append("### 出走馬 近3走詳細（クラス・着差・通過・上り・ペース）")
+    for h in bundle["horses"]:
+        st = h.get("stats") or {}
+        runs3 = st.get("last3_runs") or []
+        if not runs3:
+            continue
+        lines.append(f"- **{h['horse_no'] or '-'} {h['name']}**")
+        for r in runs3:
+            fs_str = f"/{r['field_size']}" if r.get("field_size") else ""
+            mg_str = f"({r['margin']:+.1f}s)" if r.get("margin") is not None else ""
+            l3_str = f"{r['last3f']:.1f}" if r.get("last3f") is not None else "-"
+            pci_str = f"PCI:{r['pci']:.1f}" if r.get("pci") is not None else ""
+            imp_str = f"{r['impost']}" if r.get("impost") is not None else "-"
+            lines.append(
+                f"  - `{r['date']}` {r['venue']} {r['race_name']} {r['distance']} {r['going']} **{r['rank']}{fs_str}着**{mg_str} 通過:{r['passing'] or '-'} 上り:{l3_str} {r['pace'] or '-'} {pci_str} {r.get('jockey') or '-'} {imp_str}kg {r.get('body_weight') or '-'}"
+            )
 
     return "\n".join(lines)
 

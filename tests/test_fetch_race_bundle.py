@@ -219,6 +219,85 @@ class FetchRaceBundleTestCase(unittest.TestCase):
         self.assertEqual(trifecta["combo_key"], "111204")
         self.assertEqual(trifecta["odds"], 1399.2)
 
+    def test_expert_metrics_transport_slope_fresh_jockey_weight_and_markdown(self) -> None:
+        self.assertEqual(frb._classify_transport("美浦・田中博", "中京"), "長距離遠征(関西・西日本)")
+        self.assertEqual(frb._classify_transport("美浦・田中博", "東京"), "地元(関東)")
+        self.assertEqual(frb._classify_transport("栗東・吉村", "阪神"), "地元(関西)")
+        self.assertEqual(frb._classify_transport("栗東・吉村", "中山"), "長距離遠征(関東・東日本)")
+
+        runs = frb.parse_horse_career_html(MOCK_CAREER_HTML)
+        self.assertEqual(runs[0]["c1_pos"], 10)
+        self.assertEqual(runs[0]["body_weight_kg"], 552)
+
+        stats = frb.aggregate_horse_stats(
+            runs,
+            target_surface="ダート",
+            target_distance=1800,
+            target_venue="中京",
+            target_turn="左",
+            race_date="2026-12-06",
+            current_impost=58.0,
+            current_jockey="戸崎圭",
+            current_body_weight=556,
+        )
+        self.assertEqual(stats["target_slope_type"], "急坂")
+        self.assertEqual(stats["slope_record"], "[0-1-0-0]")
+        # 2026/09/30 vs 2026/06/01 = 121 days >= 90 -> 1st place on layoff
+        self.assertEqual(stats["fresh_record"], "[1-0-0-0]")
+        self.assertEqual(stats["distance_change"], 0)
+        self.assertEqual(stats["distance_change_label"], "同距離")
+        self.assertEqual(stats["surface_change"], "継続")
+        self.assertFalse(stats["jockey_changed"])
+        self.assertEqual(stats["jockey_combo_record"], "[1-1-0-1]")
+        self.assertEqual(stats["good_weight_range"], "550kg")
+        self.assertEqual(stats["weight_vs_good_range"], "レンジ上限+6kg")
+        self.assertEqual(stats["front_lead_count_last5"], 0)
+        self.assertIsNotNone(stats["avg_corner1_ratio_last5"])
+        self.assertIsNotNone(stats["avg_position_gain_last5"])
+        self.assertEqual(stats["last3_runs"][0]["jockey"], "戸崎")
+        self.assertEqual(stats["last3_runs"][0]["field_size"], 16)
+
+        r1 = frb.parse_result_summary_html(MOCK_EARLIER_RESULT_HTML, "202607040201")
+        bias = frb.compute_same_day_bias([r1], "ダート")
+        self.assertEqual(bias["winner_c4_1st_count"], 0)
+        self.assertEqual(bias["top3_closer_count"], 0)
+        self.assertEqual(bias["avg_winner_last3f"], 36.2)
+
+        mock_bundle = {
+            "race": {
+                "race_id": "202607040211",
+                "race_name": "チャンピオンズC",
+                "venue": "中京",
+                "surface": "ダート",
+                "distance": 1800,
+                "turn": "左",
+                "going": "重",
+                "post_time": "15:40",
+                "field_size": 1,
+                "race_data02": "4回中京2日目",
+                "source_url": "https://race.netkeiba.com/race/shutuba.html?race_id=202607040211",
+            },
+            "same_day_bias": bias,
+            "horses": [
+                {
+                    "post_no": 6,
+                    "horse_no": 11,
+                    "name": "ミッキーファイト",
+                    "sex_age": "牡5",
+                    "impost": 58.0,
+                    "jockey": "戸崎圭",
+                    "weight_raw": "556(+4)",
+                    "transport": "長距離遠征(関西・西日本)",
+                    "stats": stats,
+                }
+            ],
+        }
+        md = frb.format_bundle_markdown(mock_bundle)
+        self.assertIn("条件変化・展開先行力・騎手コンビ・ローテ・馬体重詳細", md)
+        self.assertIn("出走馬 近3走詳細", md)
+        self.assertIn("長距離遠征(関西・西日本)", md)
+        self.assertIn("みやこS(GIII)", md)
+
 
 if __name__ == "__main__":
     unittest.main()

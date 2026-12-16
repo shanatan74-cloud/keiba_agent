@@ -16,6 +16,16 @@ VALID_MODES = ("manual", "equal", "dutch", "kelly")
 MULTI_HIT_TYPES = ("ワイド", "複勝")
 TRIFECTA_TYPES = ("3連単", "三連単")
 TRIO_TYPES = ("3連複", "三連複")
+EXCLUSIVE_BET_TYPE_CANONICAL: dict[str, str] = {
+    "単勝": "単勝",
+    "枠連": "枠連",
+    "馬連": "馬連",
+    "馬単": "馬単",
+    "3連複": "3連複",
+    "三連複": "3連複",
+    "3連単": "3連単",
+    "三連単": "3連単",
+}
 JRA_PAYOUT_RATES: dict[str, float] = {
     "単勝": 0.80,
     "複勝": 0.80,
@@ -299,6 +309,8 @@ def evaluate_bet_plan(plan: dict[str, Any], require_trifecta: bool | None = None
     ticket_results: list[TicketResult] = []
     torigami_labels: list[str] = []
     low_ev_labels: list[str] = []
+    overconfidence_labels: list[str] = []
+    prob_sum_by_type: dict[str, float] = {}
     for t, stake in zip(parsed_tickets, stakes):
         expected_return = round(stake * t["odds"])
         net_profit = expected_return - total_stake
@@ -318,6 +330,13 @@ def evaluate_bet_plan(plan: dict[str, Any], require_trifecta: bool | None = None
             kelly_full = round(max(0.0, (t["odds"] * p - 1.0) / (t["odds"] - 1.0)), 4)
             if ev < min_ev_val:
                 low_ev_labels.append(f"{t['type']} {t['selection']} (EV={ev:.2f} < {min_ev_val:.2f})")
+            if implied_prob > 0 and (p / implied_prob) >= 2.5:
+                overconfidence_labels.append(
+                    f"{t['type']} {t['selection']} (推定 {p * 100:.1f}% vs 市場 {implied_prob * 100:.1f}% = {p / implied_prob:.1f}倍)"
+                )
+            canon_type = EXCLUSIVE_BET_TYPE_CANONICAL.get(t["type"])
+            if canon_type:
+                prob_sum_by_type[canon_type] = prob_sum_by_type.get(canon_type, 0.0) + p
 
         ticket_results.append(
             TicketResult(
@@ -352,6 +371,15 @@ def evaluate_bet_plan(plan: dict[str, Any], require_trifecta: bool | None = None
         )
     if low_ev_labels:
         warnings.append("期待値(EV)基準未達の買い目があります: " + " / ".join(low_ev_labels))
+    for canon_type, p_sum in sorted(prob_sum_by_type.items()):
+        if p_sum > 1.0001:
+            warnings.append(
+                f"排他券種「{canon_type}」の推定確率合計が {p_sum * 100:.1f}%（100%超）です。確率設定を見直してください。"
+            )
+    if overconfidence_labels:
+        warnings.append(
+            "オーバーコンフィデンス注意（市場インプライド確率の2.5倍以上）: " + " / ".join(overconfidence_labels)
+        )
 
     if any(r.type in MULTI_HIT_TYPES for r in ticket_results):
         warnings.append(
@@ -396,6 +424,10 @@ def evaluate_bet_plan(plan: dict[str, Any], require_trifecta: bool | None = None
         portfolio_expected_return = round(exp_ret)
         portfolio_ev = round(exp_ret / total_stake, 3)
 
+    positive_stake_tickets = [r for r in ticket_results if r.stake > 0]
+    min_hit_return = min((r.expected_return for r in positive_stake_tickets), default=None)
+    max_hit_return = max((r.expected_return for r in positive_stake_tickets), default=None)
+
     budget_ok = (total_stake <= budget_val) and (len(errors) == 0)
     return {
         "budget": budget_val,
@@ -407,6 +439,8 @@ def evaluate_bet_plan(plan: dict[str, Any], require_trifecta: bool | None = None
         "synthetic_odds": synthetic_odds,
         "is_synthetic_torigami": is_synthetic_torigami,
         "has_any_torigami": has_any_torigami,
+        "min_hit_return": min_hit_return,
+        "max_hit_return": max_hit_return,
         "trifecta_count": trifecta_count,
         "trio_trifecta_overlaps": trio_trifecta_overlaps,
         "portfolio_expected_return": portfolio_expected_return,
@@ -434,6 +468,8 @@ def _error_result(
         "synthetic_odds": 0.0,
         "is_synthetic_torigami": False,
         "has_any_torigami": False,
+        "min_hit_return": None,
+        "max_hit_return": None,
         "trifecta_count": 0,
         "trio_trifecta_overlaps": [],
         "portfolio_expected_return": None,
@@ -505,6 +541,10 @@ def format_markdown(result: dict[str, Any]) -> str:
     if result.get("portfolio_ev") is not None:
         lines.append(
             f"- **ポートフォリオ期待値 (EV)**: `{result['portfolio_ev']:.2f}`（期待回収額 {result['portfolio_expected_return']:,}円）"
+        )
+    if result.get("min_hit_return") is not None and result.get("max_hit_return") is not None:
+        lines.append(
+            f"- **単発的中時払戻レンジ**: {result['min_hit_return']:,}円 〜 {result['max_hit_return']:,}円"
         )
     if result.get("trifecta_count", 0) > 0:
         lines.append(f"- **3連単候補点数**: {result['trifecta_count']}点")

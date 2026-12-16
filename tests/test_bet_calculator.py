@@ -258,6 +258,26 @@ class BetCalculatorTestCase(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 1)
 
+    def test_probability_sum_overconfidence_and_return_range_warnings(self) -> None:
+        plan = {
+            "budget": 3000,
+            "allocation_mode": "manual",
+            "tickets": [
+                {"type": "単勝", "selection": "1", "odds": 2.0, "stake": 1000, "est_prob": 0.60},
+                {"type": "単勝", "selection": "2", "odds": 10.0, "stake": 1000, "est_prob": 0.45},
+                {"type": "馬連", "selection": "1-2", "odds": 12.0, "stake": 1000, "est_prob": 0.10},
+            ],
+        }
+        res = bet_calculator.evaluate_bet_plan(plan)
+        self.assertTrue(res["budget_ok"])
+        self.assertEqual(res["min_hit_return"], 2000)
+        self.assertEqual(res["max_hit_return"], 12000)
+        self.assertTrue(any("100%超" in w for w in res["warnings"]))
+        self.assertTrue(any("オーバーコンフィデンス" in w for w in res["warnings"]))
+        md = bet_calculator.format_markdown(res)
+        self.assertIn("単発的中時払戻レンジ", md)
+        self.assertIn("2,000円 〜 12,000円", md)
+
 
 if __name__ == "__main__":
     unittest.main()

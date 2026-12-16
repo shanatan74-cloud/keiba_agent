@@ -18,7 +18,7 @@ tools: [search_web, read_file, run_command]
      `python -X utf8 .agents/plugins/keiba-predictor/skills/keiba-prediction/scripts/fetch_race_bundle.py --race-id <race_id> --include-odds --include-earlier-races --format markdown`
    - 開催日（`YYYY-MM-DD`）が確定している場合は `--race-date <YYYY-MM-DD>` も付与し、ローテーション日数・中何週を正確に計算させること。
 2. **`search_web` ＆ `fetch_verified_source.py` は定性情報・補足に特化**：
-   - バッチツールが機械集計した出走表・戦績集計はそのまま基準データとし、`search_web` は**血統（父・母父）・追い切りタイム＆評価・馬具変更・陣営コメント・クッション値／含水率（JRA公式発表）・コース替わり（A/B/C/Dコース）**の収集に集中させること。
+   - バッチツールが機械集計した出走表・戦績集計はそのまま基準データとし、`search_web` は**血統（父・母父）・追い切りタイム＆評価（1週前・最終のコース/併せ馬/脚色）・馬具変更（ブリンカー・チークピーシーズ・シャドーロール・メンコ・舌縛り等）＆去勢（セン馬転向）・陣営コメント・クッション値／含水率（JRA公式発表）・コース替わり初週か（A/B/C/Dコース）・ハンデ/斤量条件（3歳馬の古馬比斤量恩恵等）**の収集に集中させること。
    - 重要なJRA公式／地方競馬／netkeibaニュースURLが見つかった場合は、`fetch_verified_source.py --url "<URL>" --format markdown` で原文を確認すること。
    - ※地方競馬等で `fetch_race_bundle.py` が未対応/出馬表未確定の場合のみ、従来通り `--jma-venue`＋`fetch_verified_source.py`＋`search_web` で収集すること。
 3. **曖昧な概算表記・記憶補完の禁止**：
